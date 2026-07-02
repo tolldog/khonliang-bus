@@ -1417,6 +1417,12 @@ class BusServer:
         try:
             path = self._agent_log_dir / f"{_log_file_name(agent_id)}.log"
             try:
+                # Depth-1 by design: if an undrained .log.1 is overwritten here
+                # (agent crash-looping >cap bytes/generation while the log agent
+                # is down), the tailer's generation check counts the loss via
+                # record_drop rather than losing it silently. Deeper retention
+                # means the tailer must own .log.1 lifecycle (delete-after-
+                # drain + rename-race guards) — a follow-up, not a patch.
                 if path.exists() and path.stat().st_size > self._agent_log_max_bytes:
                     path.replace(path.parent / (path.name + ".1"))
             except OSError as e:
@@ -4212,9 +4218,12 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
             raise HTTPException(status_code=503, detail={
                 "error": "log agent unreachable",
                 "cause": str(result["error"]),
+                # The ABSOLUTIZED dir, not the raw config string — a relative
+                # --log-dir would send operators to a path that only resolves
+                # from the bus's cwd, in the exact moment they're debugging.
                 "hint": (
-                    f"raw log files at {bus.config.get('agent_log_dir')}"
-                    if bus.config.get("agent_log_dir")
+                    f"raw log files at {bus._agent_log_dir}"
+                    if bus._agent_log_dir is not None
                     else "L0 file logging is disabled on this bus (--log-dir)"
                 ),
             })

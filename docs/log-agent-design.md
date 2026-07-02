@@ -47,7 +47,11 @@ casing — verified).
    file exceeds `agent_log_max_bytes` (default 50MB), rename to `.log.1`.
    Missing file = success; **any rotation error is swallowed** (warn + skip).
    Depth-1 `.log.1` means a crash-loop overwrites earlier evidence — accepted
-   trade-off, bounded by the supervisor give-up ceiling (▸R6c).
+   trade-off, bounded by the supervisor give-up ceiling (▸R6c) and by the size
+   gate (only >cap generations rotate at all). The tailer's generation check
+   counts an overwritten backlog via `record_drop` (`drop_count_24h`), so the
+   loss is observable. Deeper retention requires the tailer to own `.log.1`
+   lifecycle (delete-after-drain + rename-race guards) — follow-up scope.
 4. **Unbuffered children** (▸R5): `env={**os.environ, "PYTHONUNBUFFERED": "1"}`
    — Python children block-buffer stdout to files (~8KB), so crash-adjacent
    lines (the ones that matter) would sit in a buffer lost on SIGKILL.

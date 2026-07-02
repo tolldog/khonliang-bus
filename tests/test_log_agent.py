@@ -278,6 +278,22 @@ def test_logs_query_limp_verdict_when_no_log_agent(client, tmp_path):
     assert str(tmp_path / "logs") in detail["hint"]            # …with the L0 fallback
 
 
+def test_logs_query_limp_hint_absolutizes_relative_dir(tmp_path, monkeypatch):
+    """A relative --log-dir must surface ABSOLUTIZED in the limp hint — the
+    operator reading the 503 is exactly the person who can't be sent to a
+    path that only resolves from the bus's cwd (codex R7)."""
+    monkeypatch.chdir(tmp_path)
+    app = create_app(
+        db_path=str(tmp_path / "bus.db"),
+        config={"agent_log_dir": "logs/agents"},
+    )
+    r = TestClient(app).get("/v1/logs/query", params={"pattern": "x"})
+    assert r.status_code == 503
+    hint = r.json()["detail"]["hint"]
+    assert str(tmp_path / "logs" / "agents") in hint
+    assert "raw log files at logs/agents" not in hint
+
+
 def test_logs_query_stale_canonical_falls_back_to_type(client, monkeypatch):
     """A stale crashed 'log-agent' row fails at DISPATCH; the route must still
     retry type routing and reach a healthy custom-id instance."""
