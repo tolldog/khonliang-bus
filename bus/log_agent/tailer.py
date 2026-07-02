@@ -89,6 +89,15 @@ class Tailer:
         records: list[LogRecord] = []
 
         if stored is None:
+            # Fresh substrate (first install, or substrate.db lost): a
+            # pre-existing .log.1 is pre-rotation backlog this substrate has
+            # never seen — drain it fully or those outage-era lines are
+            # silently unrecoverable (codex R9). No duplicate risk: no
+            # history exists to duplicate against.
+            rotated = path.parent / (path.name + ".1")
+            if rotated.exists():
+                _, backlog = self._read_complete_lines(rotated, 0, agent_id, drain_to_eof=True)
+                records.extend(backlog)
             inode, offset = st.st_ino, 0
         else:
             inode, offset = stored

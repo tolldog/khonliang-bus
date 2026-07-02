@@ -4198,10 +4198,16 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
         # Target the CANONICAL singleton id first so results stay deterministic
         # if a second instance ever registers (each tails its own filesystem);
         # fall back to type routing for custom-id single-instance deployments.
-        result = await bus.handle_request(RequestMessage(
-            agent_id="log-agent", operation="log_query", args=args, timeout=20.0,
-        ))
-        if isinstance(result, dict) and result.get("error"):
+        # The id is NOT reserved, so verify the registration under "log-agent"
+        # actually IS one — an unrelated agent squatting on the id must not
+        # serve fleet-log queries as a 200-with-wrong-data (codex R9).
+        reg = bus.db.get_registration("log-agent")
+        result: dict | None = None
+        if reg is not None and reg.get("agent_type") == "log-agent":
+            result = await bus.handle_request(RequestMessage(
+                agent_id="log-agent", operation="log_query", args=args, timeout=20.0,
+            ))
+        if result is None or (isinstance(result, dict) and result.get("error")):
             # ANY canonical-id failure falls back to type routing — a stale
             # crashed "log-agent" row fails at DISPATCH (not resolution), and a
             # healthy custom-id instance must still serve then. Type routing

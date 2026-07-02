@@ -141,6 +141,20 @@ def test_tailer_drains_rotated_backlog_before_reset(tmp_path):
     assert "forwarded" in msgs and len(msgs) == 3  # no duplicates either
 
 
+def test_tailer_fresh_substrate_drains_preexisting_rotated(tmp_path):
+    """First install (or lost substrate.db) with an already-rotated .log.1:
+    that backlog predates any offset history and must still be ingested —
+    those are exactly the outage-era lines the pipeline exists to recover
+    (codex R9). No duplicate risk: a fresh substrate has no history."""
+    d, s, t = _tailer(tmp_path)
+    (d / "a1.log.1").write_text("pre-rotation history\n")
+    (d / "a1.log").write_text("current line\n")
+    assert t.sweep() == 2
+    msgs = {r["message"] for r in s.query(agent_id="a1")}
+    assert msgs == {"pre-rotation history", "current line"}
+    assert t.sweep() == 0  # offset stored — the .log.1 drain happens ONCE
+
+
 def test_tailer_keeps_blank_lines(tmp_path):
     """'Never drops a line' is literal — blank separators in multi-line output
     must survive so log_query reconstructs the stream exactly."""
@@ -296,11 +310,17 @@ def test_logs_query_limp_hint_absolutizes_relative_dir(tmp_path, monkeypatch):
     assert "raw log files at logs/agents" not in hint
 
 
-def test_logs_query_stale_canonical_falls_back_to_type(client, monkeypatch):
+def test_logs_query_stale_canonical_falls_back_to_type(client, tmp_path, monkeypatch):
     """A stale crashed 'log-agent' row fails at DISPATCH; the route must still
     retry type routing and reach a healthy custom-id instance."""
     import bus.server as srv
+    from bus.db import BusDB
 
+    # A REAL (stale) canonical registration — the route only id-routes when
+    # the row exists and is typed log-agent.
+    BusDB(str(tmp_path / "bus.db")).register_agent(
+        "log-agent", "log-agent", callback_url="", pid=999999
+    )
     calls: list[str] = []
 
     async def _fake_handle(self, req):
@@ -314,6 +334,28 @@ def test_logs_query_stale_canonical_falls_back_to_type(client, monkeypatch):
     r = client.get("/v1/logs/query", params={"pattern": "x"})
     assert r.status_code == 200                 # served by the healthy instance
     assert calls == ["canonical", "type"]       # fallback fired on dispatch error
+
+
+def test_logs_query_skips_squatter_on_canonical_id(client, tmp_path, monkeypatch):
+    """'log-agent' is not a reserved id — an unrelated agent registered under
+    it must NOT serve fleet-log queries as 200-with-wrong-data. The route
+    type-checks the registration and goes straight to type routing (codex R9)."""
+    import bus.server as srv
+    from bus.db import BusDB
+
+    BusDB(str(tmp_path / "bus.db")).register_agent(
+        "log-agent", "researcher", callback_url="", pid=999999
+    )
+    calls: list[str] = []
+
+    async def _fake_handle(self, req):
+        calls.append("canonical" if req.agent_id == "log-agent" else "type")
+        return {"result": {"lines": [], "count": 0}, "trace_id": "t"}
+
+    monkeypatch.setattr(srv.BusServer, "handle_request", _fake_handle)
+    r = client.get("/v1/logs/query", params={"pattern": "x"})
+    assert r.status_code == 200
+    assert calls == ["type"]                    # squatter never dispatched to
 
 
 def test_logs_query_limp_verdict_on_dispatch_error(client, monkeypatch):
