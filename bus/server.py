@@ -4201,18 +4201,29 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
         # The id is NOT reserved, so verify the registration under "log-agent"
         # actually IS one — an unrelated agent squatting on the id must not
         # serve fleet-log queries as a 200-with-wrong-data (codex R9).
+        async def _try_dispatch(msg: RequestMessage) -> dict:
+            # Dispatch to a stale registration can RAISE, not just return an
+            # error dict (a lingering WS row falls back to httpx against its
+            # "ws://connected" placeholder → UnsupportedProtocol). This route
+            # must degrade to the limp verdict, never 500 (codex R10).
+            try:
+                result = await bus.handle_request(msg)
+                return result if isinstance(result, dict) else {"result": result}
+            except Exception as e:
+                return {"error": f"dispatch failed: {e}"}
+
         reg = bus.db.get_registration("log-agent")
         result: dict | None = None
         if reg is not None and reg.get("agent_type") == "log-agent":
-            result = await bus.handle_request(RequestMessage(
+            result = await _try_dispatch(RequestMessage(
                 agent_id="log-agent", operation="log_query", args=args, timeout=20.0,
             ))
-        if result is None or (isinstance(result, dict) and result.get("error")):
+        if result is None or result.get("error"):
             # ANY canonical-id failure falls back to type routing — a stale
             # crashed "log-agent" row fails at DISPATCH (not resolution), and a
             # healthy custom-id instance must still serve then. Type routing
             # filters to healthy, so the retry can't re-pick the stale row.
-            result = await bus.handle_request(RequestMessage(
+            result = await _try_dispatch(RequestMessage(
                 agent_type="log-agent", operation="log_query", args=args, timeout=20.0,
             ))
         # ANY dispatch-level error means the log path can't serve this query —

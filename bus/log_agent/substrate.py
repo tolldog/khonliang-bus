@@ -34,7 +34,11 @@ class SqliteSubstrate:
     def __init__(self, db_path: str | Path, retention_days: float = 14.0):
         self.db_path = str(db_path)
         self.retention_days = float(retention_days)
-        self._drop_count = 0
+        # Timestamps, not a monotonic counter — drop_count_24h must mean the
+        # last 24h, not "since startup" on a long-lived agent (codex R10).
+        # Drops are rare (one per lost rotation generation); pruning on read
+        # keeps this bounded.
+        self._drop_times: list[float] = []
         # The agent may start before the bus has written any L0 file (fresh
         # deployment) — sqlite can't create a db in a missing directory.
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -160,7 +164,7 @@ class SqliteSubstrate:
                 "line_count": row["n"],
                 "last_ingest_ts": last,
                 "ingest_lag_s": (time.time() - last) if last else None,
-                "drop_count_24h": self._drop_count,
+                "drop_count_24h": self._drops_in_window(),
                 "retention_window_s": int(self.retention_days * 86400),
             }
         except sqlite3.Error as e:
@@ -174,7 +178,12 @@ class SqliteSubstrate:
 
     def record_drop(self, n: int = 1) -> None:
         """Diagnostic counter for lines dropped on persistent ingest failure."""
-        self._drop_count += n
+        self._drop_times.extend([time.time()] * n)
+
+    def _drops_in_window(self, window_s: float = 86400.0) -> int:
+        cutoff = time.time() - window_s
+        self._drop_times = [t for t in self._drop_times if t >= cutoff]
+        return len(self._drop_times)
 
     # -- tail offsets (used by the tailer) --
 

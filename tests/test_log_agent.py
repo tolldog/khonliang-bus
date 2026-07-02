@@ -76,6 +76,18 @@ def test_substrate_status(tmp_path):
     assert st["line_count"] == 1 and st["last_ingest_ts"] is not None
 
 
+def test_substrate_drop_count_is_windowed(tmp_path):
+    """drop_count_24h means the LAST 24 HOURS — a long-lived agent must not
+    report startup-era drops forever (codex R10)."""
+    import time as _time
+
+    s = SqliteSubstrate(tmp_path / "sub.db")
+    s.record_drop()
+    assert s.status()["drop_count_24h"] == 1
+    s._drop_times[0] = _time.time() - 90000     # age the drop past 24h
+    assert s.status()["drop_count_24h"] == 0
+
+
 # ---------------------------------------------------------------------------
 # Tailer
 # ---------------------------------------------------------------------------
@@ -334,6 +346,38 @@ def test_logs_query_stale_canonical_falls_back_to_type(client, tmp_path, monkeyp
     r = client.get("/v1/logs/query", params={"pattern": "x"})
     assert r.status_code == 200                 # served by the healthy instance
     assert calls == ["canonical", "type"]       # fallback fired on dispatch error
+
+
+def test_logs_query_survives_raising_dispatch(client, tmp_path, monkeypatch):
+    """Dispatch to a stale WS registration RAISES out of handle_request (httpx
+    UnsupportedProtocol on the 'ws://connected' placeholder) — the route must
+    fall back / limp-503, never 500 (codex R10)."""
+    import bus.server as srv
+    from bus.db import BusDB
+
+    BusDB(str(tmp_path / "bus.db")).register_agent(
+        "log-agent", "log-agent", callback_url="ws://connected", pid=999999
+    )
+    calls: list[str] = []
+
+    async def _raising_handle(self, req):
+        calls.append("canonical" if req.agent_id == "log-agent" else "type")
+        if req.agent_id == "log-agent":
+            raise RuntimeError("Unsupported protocol 'ws'")
+        return {"result": {"lines": [], "count": 0}, "trace_id": "t"}
+
+    monkeypatch.setattr(srv.BusServer, "handle_request", _raising_handle)
+    r = client.get("/v1/logs/query", params={"pattern": "x"})
+    assert r.status_code == 200                 # fallback served despite the raise
+    assert calls == ["canonical", "type"]
+
+    async def _always_raises(self, req):
+        raise RuntimeError("Unsupported protocol 'ws'")
+
+    monkeypatch.setattr(srv.BusServer, "handle_request", _always_raises)
+    r = client.get("/v1/logs/query", params={"pattern": "x"})
+    assert r.status_code == 503                 # limp verdict, not a 500
+    assert "dispatch failed" in r.json()["detail"]["cause"]
 
 
 def test_logs_query_skips_squatter_on_canonical_id(client, tmp_path, monkeypatch):
