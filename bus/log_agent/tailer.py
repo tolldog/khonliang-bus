@@ -25,6 +25,12 @@ from bus.log_agent.substrate import LogRecord, SqliteSubstrate
 
 logger = logging.getLogger(__name__)
 
+#: Per-file read cap per sweep. A huge backlog (log-agent outage, chatty
+#: agent) must not be slurped in one shot — bounded memory and short sweeps
+#: matter most exactly when the log path is under stress (Copilot). Progress
+#: is incremental: the offset advances each sweep until the backlog drains.
+MAX_SWEEP_BYTES = 8 * 1024 * 1024
+
 #: Matches the fleet-standard ``%(asctime)s %(name)s %(levelname)s ...`` shape.
 _LINE_RE = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)\s+\S+\s+"
@@ -91,12 +97,21 @@ class Tailer:
         if stored is None:
             # Fresh substrate (first install, or substrate.db lost): a
             # pre-existing .log.1 is pre-rotation backlog this substrate has
-            # never seen — drain it fully or those outage-era lines are
-            # silently unrecoverable (codex R9). No duplicate risk: no
-            # history exists to duplicate against.
+            # never seen — drain it or those outage-era lines are silently
+            # unrecoverable (codex R9). No duplicate risk: no history exists
+            # to duplicate against. An over-cap backlog stores the ROTATED
+            # file's (inode, offset), which the inode-change branch below
+            # picks up next sweep and keeps draining.
             rotated = path.parent / (path.name + ".1")
             if rotated.exists():
-                _, backlog = self._read_complete_lines(rotated, 0, agent_id, drain_to_eof=True)
+                rot_ino = rotated.stat().st_ino
+                new_off, backlog, eof = self._read_complete_lines(
+                    rotated, 0, agent_id, drain_to_eof=True
+                )
+                if not eof:
+                    return self.substrate.ingest_with_offset(
+                        backlog, str(path), rot_ino, new_off
+                    )
                 records.extend(backlog)
             inode, offset = st.st_ino, 0
         else:
@@ -104,13 +119,21 @@ class Tailer:
             if inode != st.st_ino:
                 # Rotated (rename): drain the old inode's remainder from .log.1
                 # BEFORE resetting, else the unforwarded backlog is lost (▸R1).
-                records.extend(self._drain_rotated(path, inode, offset, agent_id))
+                backlog, eof, drain_off = self._drain_rotated(path, inode, offset, agent_id)
+                if not eof:
+                    # Over-cap backlog: stay on the old inode and continue
+                    # next sweep — the fresh file waits its turn (bounded
+                    # memory beats one giant sweep).
+                    return self.substrate.ingest_with_offset(
+                        backlog, str(path), inode, drain_off
+                    )
+                records.extend(backlog)
                 inode, offset = st.st_ino, 0
             elif st.st_size < offset:
                 # Same inode, shrunk: copytruncate-style rotation.
                 offset = 0
 
-        new_offset, fresh = self._read_complete_lines(path, offset, agent_id)
+        new_offset, fresh, _ = self._read_complete_lines(path, offset, agent_id)
         records.extend(fresh)
         if not records and stored == (inode, new_offset):
             return 0
@@ -121,37 +144,49 @@ class Tailer:
 
     def _drain_rotated(
         self, path: Path, old_inode: int, offset: int, agent_id: str
-    ) -> list[LogRecord]:
+    ) -> tuple[list[LogRecord], bool, int]:
+        """-> (records, drained_to_eof, new_offset). ``drained_to_eof`` False
+        means the cap was hit — the caller persists ``new_offset`` against the
+        OLD inode and continues next sweep."""
         rotated = path.parent / (path.name + ".1")
         try:
             if rotated.stat().st_ino != old_inode:
                 # A different (older) rotation generation — the backlog is gone.
                 self.substrate.record_drop()
-                return []
+                return [], True, 0
         except OSError:
             self.substrate.record_drop()
-            return []
-        _, records = self._read_complete_lines(rotated, offset, agent_id, drain_to_eof=True)
-        return records
+            return [], True, 0
+        new_off, records, eof = self._read_complete_lines(
+            rotated, offset, agent_id, drain_to_eof=True
+        )
+        return records, eof, new_off
 
     def _read_complete_lines(
         self, path: Path, offset: int, agent_id: str, *, drain_to_eof: bool = False
-    ) -> tuple[int, list[LogRecord]]:
-        """Read from ``offset``, stopping at the LAST newline (▸R10) — unless
-        draining a rotated file, where EOF is final (no more writes coming, so
-        a trailing fragment is a complete-enough last line)."""
+    ) -> tuple[int, list[LogRecord], bool]:
+        """Read up to MAX_SWEEP_BYTES from ``offset``, stopping at the LAST
+        newline (▸R10) — unless draining a rotated file AT EOF, where a
+        trailing fragment is a complete-enough last line (no more writes
+        coming). Returns (new_offset, records, hit_eof)."""
         with open(path, "rb") as f:
             f.seek(offset)
-            chunk = f.read()
+            chunk = f.read(MAX_SWEEP_BYTES)
+        eof = len(chunk) < MAX_SWEEP_BYTES
         if not chunk:
-            return offset, []
-        if drain_to_eof:
+            return offset, [], True
+        if drain_to_eof and eof:
             consumed = len(chunk)
         else:
             last_nl = chunk.rfind(b"\n")
-            if last_nl < 0:
-                return offset, []  # only a partial line so far — carry it
-            consumed = last_nl + 1
+            if last_nl >= 0:
+                consumed = last_nl + 1
+            elif not eof:
+                # A single line larger than the cap: split it rather than
+                # never advancing (a stalled tailer loses everything after).
+                consumed = len(chunk)
+            else:
+                return offset, [], eof  # partial line still growing — carry it
         now = time.time()
         # Blank lines are kept — "never drops a line" is literal: multi-line
         # output with intentional blank separators must reconstruct from
@@ -160,4 +195,4 @@ class Tailer:
             _parse_line(raw.decode("utf-8", errors="replace"), agent_id, now)
             for raw in chunk[:consumed].splitlines()
         ]
-        return offset + consumed, records
+        return offset + consumed, records, eof

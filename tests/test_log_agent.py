@@ -164,6 +164,34 @@ def test_tailer_drains_rotated_backlog_before_reset(tmp_path):
     assert "forwarded" in msgs and len(msgs) == 3  # no duplicates either
 
 
+def test_tailer_over_cap_backlog_drains_across_sweeps(tmp_path, monkeypatch):
+    """A rotated backlog larger than MAX_SWEEP_BYTES must drain incrementally
+    across sweeps — bounded memory, no loss, no duplicates, and the fresh
+    file's lines land after the backlog (Copilot: no one-shot slurp)."""
+    import bus.log_agent.tailer as tl
+
+    monkeypatch.setattr(tl, "MAX_SWEEP_BYTES", 64)
+    d, s, t = _tailer(tmp_path)
+    p = d / "a1.log"
+    p.write_text("seed\n")
+    t.sweep()
+    backlog = [f"backlog line {i:04d}" for i in range(20)]  # ~340B >> 64B cap
+    with open(p, "a") as f:
+        f.write("".join(line + "\n" for line in backlog))
+    p.replace(d / "a1.log.1")
+    p.write_text("fresh line\n")
+
+    for _ in range(20):  # each sweep makes bounded progress
+        t.sweep()
+    msgs = [r["message"] for r in s.query(agent_id="a1", limit=100)]
+    assert msgs.count("fresh line") == 1
+    # Complete and duplicate-free (each sweep's chunk gets its own ingest ts,
+    # so global newest-first order interleaves buckets — within-bucket order
+    # is covered by test_substrate_same_ts_lines_keep_file_order).
+    assert sorted(m for m in msgs if m.startswith("backlog")) == backlog
+    assert len(msgs) == len(backlog) + 2  # seed + backlog + fresh
+
+
 def test_tailer_fresh_substrate_drains_preexisting_rotated(tmp_path):
     """First install (or lost substrate.db) with an already-rotated .log.1:
     that backlog predates any offset history and must still be ingested —
@@ -480,7 +508,11 @@ async def test_logs_query_e2e_real_agent_over_uds(tmp_path):
     finally:
         if agent_task is not None:
             agent_task.cancel()
-            with pytest.raises((asyncio.CancelledError, Exception)):
+            # Only the cancellation is expected — anything else is a real
+            # agent failure the test must surface, not swallow (Copilot).
+            try:
                 await agent_task
+            except asyncio.CancelledError:
+                pass
         server.should_exit = True
         await server_task

@@ -73,7 +73,10 @@ class LogAgent:
     ):
         self.agent_id = agent_id
         self.bus_url = bus_url
-        self.log_dir = log_dir
+        # Absolutize: a manual start with a relative --log-dir would tail
+        # whatever happens to sit under the agent's own cwd and serve
+        # convincing empty results (Copilot). The bus exports absolute.
+        self.log_dir = os.path.abspath(log_dir)
         self.substrate = substrate or SqliteSubstrate(
             os.path.join(log_dir, "substrate.db"),
             retention_days=float(os.environ.get("KHONLIANG_LOG_RETENTION_DAYS", 14)),
