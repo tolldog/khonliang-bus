@@ -76,12 +76,24 @@ class LogAgent:
         # Absolutize: a manual start with a relative --log-dir would tail
         # whatever happens to sit under the agent's own cwd and serve
         # convincing empty results (Copilot). The bus exports absolute.
+        # self.log_dir is the ONLY dir used from here on — substrate and
+        # tailer built from the raw param would silently diverge from it.
         self.log_dir = os.path.abspath(log_dir)
+        # Fail SOFT on a malformed retention env var: this agent is the
+        # debugging floor — a mis-typed knob must not stop it from starting.
+        raw_retention = os.environ.get("KHONLIANG_LOG_RETENTION_DAYS", "")
+        try:
+            retention_days = float(raw_retention) if raw_retention else 14.0
+        except ValueError:
+            logger.warning(
+                "invalid KHONLIANG_LOG_RETENTION_DAYS=%r; using 14", raw_retention
+            )
+            retention_days = 14.0
         self.substrate = substrate or SqliteSubstrate(
-            os.path.join(log_dir, "substrate.db"),
-            retention_days=float(os.environ.get("KHONLIANG_LOG_RETENTION_DAYS", 14)),
+            os.path.join(self.log_dir, "substrate.db"),
+            retention_days=retention_days,
         )
-        self.tailer = Tailer(log_dir, self.substrate)
+        self.tailer = Tailer(self.log_dir, self.substrate)
         self._stop = asyncio.Event()
 
     # -- skills (synchronous; sqlite ops are fast) --

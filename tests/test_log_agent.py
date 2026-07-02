@@ -315,6 +315,19 @@ def test_self_test_roundtrip(tmp_path):
     assert result["ok"] is True and result["probe_found"] is True
 
 
+def test_agent_absolutizes_and_fails_soft_on_bad_retention(tmp_path, monkeypatch):
+    """A relative --log-dir must resolve ONE absolute dir for tailer AND
+    substrate (a partial absolutize made them diverge), and a malformed
+    retention env var must not stop the debugging floor from starting."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KHONLIANG_LOG_RETENTION_DAYS", "banana")
+    a = LogAgent("log-agent", "http://localhost:1", "rel/logs")
+    assert os.path.isabs(a.log_dir)
+    assert str(a.tailer.log_dir) == a.log_dir
+    assert a.substrate.db_path == os.path.join(a.log_dir, "substrate.db")
+    assert a.substrate.retention_days == 14.0  # fail-soft, not a crash
+
+
 def test_ws_target_forms(tmp_path):
     a = _agent(tmp_path)
     a.bus_url = "http://localhost:8787"

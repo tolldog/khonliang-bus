@@ -33,7 +33,10 @@ class SqliteSubstrate:
 
     def __init__(self, db_path: str | Path, retention_days: float = 14.0):
         self.db_path = str(db_path)
-        self.retention_days = float(retention_days)
+        # Non-positive retention would put the cutoff at/after "now" and
+        # silently delete every stored line — a data-loss foot-gun for a
+        # misconfigured env var. Fall back to the default instead (Copilot).
+        self.retention_days = float(retention_days) if float(retention_days) > 0 else 14.0
         # Timestamps, not a monotonic counter — drop_count_24h must mean the
         # last 24h, not "since startup" on a long-lived agent (codex R10).
         # Drops are rare (one per lost rotation generation); pruning on read
@@ -180,7 +183,8 @@ class SqliteSubstrate:
             return cur.rowcount
 
     def record_drop(self, n: int = 1) -> None:
-        """Diagnostic counter for lines dropped on persistent ingest failure."""
+        """Diagnostic counter for dropped lines — e.g. a rotated backlog
+        overwritten or vanished before the tailer could drain it."""
         self._drop_times.extend([time.time()] * n)
 
     def _drops_in_window(self, window_s: float = 86400.0) -> int:
