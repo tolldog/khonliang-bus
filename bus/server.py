@@ -4195,7 +4195,11 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
         result = await bus.handle_request(RequestMessage(
             agent_id="log-agent", operation="log_query", args=args, timeout=20.0,
         ))
-        if isinstance(result, dict) and "no healthy agent" in str(result.get("error", "")):
+        if isinstance(result, dict) and result.get("error"):
+            # ANY canonical-id failure falls back to type routing — a stale
+            # crashed "log-agent" row fails at DISPATCH (not resolution), and a
+            # healthy custom-id instance must still serve then. Type routing
+            # filters to healthy, so the retry can't re-pick the stale row.
             result = await bus.handle_request(RequestMessage(
                 agent_type="log-agent", operation="log_query", args=args, timeout=20.0,
             ))

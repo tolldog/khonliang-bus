@@ -278,6 +278,26 @@ def test_logs_query_limp_verdict_when_no_log_agent(client, tmp_path):
     assert str(tmp_path / "logs") in detail["hint"]            # …with the L0 fallback
 
 
+def test_logs_query_stale_canonical_falls_back_to_type(client, monkeypatch):
+    """A stale crashed 'log-agent' row fails at DISPATCH; the route must still
+    retry type routing and reach a healthy custom-id instance."""
+    import bus.server as srv
+
+    calls: list[str] = []
+
+    async def _fake_handle(self, req):
+        if req.agent_id == "log-agent":
+            calls.append("canonical")
+            return {"error": "agent log-agent not connected via WebSocket", "trace_id": "t"}
+        calls.append("type")
+        return {"result": {"lines": [], "count": 0}, "trace_id": "t"}
+
+    monkeypatch.setattr(srv.BusServer, "handle_request", _fake_handle)
+    r = client.get("/v1/logs/query", params={"pattern": "x"})
+    assert r.status_code == 200                 # served by the healthy instance
+    assert calls == ["canonical", "type"]       # fallback fired on dispatch error
+
+
 def test_logs_query_limp_verdict_on_dispatch_error(client, monkeypatch):
     """A crashed-but-still-registered log agent errors at dispatch ('not
     connected via WebSocket'), not at resolution — that window must ALSO 503
