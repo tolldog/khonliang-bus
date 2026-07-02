@@ -145,8 +145,11 @@ class SqliteSubstrate:
         params.append(max(1, min(int(limit), 5000)))
         with self._conn() as c:
             rows = c.execute(
+                # id ASC within a ts bucket: parse-fallback batches (whole
+                # tracebacks) share one ts, and id DESC would return the stack
+                # bottom-to-top (codex R11). Buckets stay newest-first.
                 f"SELECT ts, agent_id, level, message FROM log_lines "
-                f"WHERE {' AND '.join(clauses)} ORDER BY ts DESC, id DESC LIMIT ?",
+                f"WHERE {' AND '.join(clauses)} ORDER BY ts DESC, id ASC LIMIT ?",
                 params,
             ).fetchall()
         return [dict(r) for r in rows]

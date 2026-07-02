@@ -76,6 +76,17 @@ def test_substrate_status(tmp_path):
     assert st["line_count"] == 1 and st["last_ingest_ts"] is not None
 
 
+def test_substrate_same_ts_lines_keep_file_order(tmp_path):
+    """A parse-fallback batch (a whole traceback) shares one ts — within that
+    bucket, query must return FILE order, not reversed (codex R11)."""
+    s = SqliteSubstrate(tmp_path / "sub.db")
+    ts = 1000.0
+    s.ingest([LogRecord(ts=ts, agent_id="a1", level=None, message=m)
+              for m in ("Traceback (most recent call last):", "  File x", "Error: boom")])
+    msgs = [r["message"] for r in s.query(agent_id="a1")]
+    assert msgs == ["Traceback (most recent call last):", "  File x", "Error: boom"]
+
+
 def test_substrate_drop_count_is_windowed(tmp_path):
     """drop_count_24h means the LAST 24 HOURS — a long-lived agent must not
     report startup-era drops forever (codex R10)."""

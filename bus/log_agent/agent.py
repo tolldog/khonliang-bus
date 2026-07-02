@@ -188,10 +188,18 @@ class LogAgent:
                 while True:
                     # to_thread: a large backlog sweep must not block the
                     # heartbeat/request loop past the 90s staleness window.
-                    await asyncio.to_thread(self.tailer.sweep)
-                    if time.monotonic() - last_retention > RETENTION_INTERVAL_S:
-                        await asyncio.to_thread(self.substrate.enforce_retention)
-                        last_retention = time.monotonic()
+                    # Catch-all: a substrate failure (sqlite3.Error on a
+                    # corrupt/readonly db) must degrade THIS loop only — if it
+                    # escaped, FIRST_COMPLETED would tear down the control
+                    # channel and even substrate_status couldn't report what
+                    # broke (codex R11).
+                    try:
+                        await asyncio.to_thread(self.tailer.sweep)
+                        if time.monotonic() - last_retention > RETENTION_INTERVAL_S:
+                            await asyncio.to_thread(self.substrate.enforce_retention)
+                            last_retention = time.monotonic()
+                    except Exception as e:
+                        logger.warning("sweep failed (session stays up): %s", e)
                     await asyncio.sleep(SWEEP_INTERVAL_S)
 
             async def _messages():
