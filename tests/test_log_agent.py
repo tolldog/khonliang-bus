@@ -187,7 +187,9 @@ def test_tailer_copytruncate_resets(tmp_path):
 
 def test_tailer_filename_roundtrip():
     """The tailer inverts the bus's percent-encoded filename mapping exactly."""
-    for agent_id in ("researcher-primary", "a/b", "a_b", "unicode-ключ", "a.b"):
+    # "" and "%" are the adversarial pair: "" encodes to the bare-% sentinel,
+    # a literal "%" agent to "%25" — the decoder must keep them distinct.
+    for agent_id in ("researcher-primary", "a/b", "a_b", "unicode-ключ", "a.b", "", "%"):
         assert _agent_id_from_filename(_log_file_name(agent_id) + ".log") == agent_id
 
 

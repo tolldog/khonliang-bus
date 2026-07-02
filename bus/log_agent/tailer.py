@@ -35,6 +35,11 @@ _LINE_RE = re.compile(
 def _agent_id_from_filename(name: str) -> str:
     """Invert the bus's percent-encoded ``_log_file_name`` mapping."""
     stem = name[:-4] if name.endswith(".log") else name
+    if stem == "%":
+        # The empty-id sentinel. A literal "%" agent encodes to "%25", so a
+        # bare "%" is outside the encoder's image — without this case,
+        # unquote() would merge both onto "%" and break the bijection.
+        return ""
     return urllib.parse.unquote(stem)
 
 
