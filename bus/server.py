@@ -3369,6 +3369,48 @@ def _pid_alive(pid: int) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# bus_diagnose distill enrichment (design D10, fr_khonliang-bus_331fadc8)
+#
+# When available, distill output enriches the *recommendation* field only —
+# the verdict path is never touched (FR hard rule). See the /v1/diagnose
+# route: verdict + base recommendation are fully computed by bus.diagnose()
+# BEFORE any of this runs, and this whole block sits behind a
+# wait_for(timeout)/try-except that can only append to recommendation and
+# swallows everything — the guarantee is structural, not disciplinary.
+# ---------------------------------------------------------------------------
+
+#: How far back to look for the diagnosed agent's recent trouble.
+DIAGNOSE_ENRICH_WINDOW_S = 900.0
+#: Wall-clock backstop on the WHOLE enrichment attempt (dispatch lookup +
+#: WS round-trip) — distill must never slow down a diagnose call.
+DIAGNOSE_ENRICH_TIMEOUT_S = 3.0
+
+
+def _summarize_diagnose_enrichment(payload: dict[str, Any] | None) -> str | None:
+    """A SHORT hint from a ``logs_distill`` payload, or None for no signal.
+
+    Pure and side-effect-free so it's testable without the route/dispatch
+    machinery. Never raises — a malformed payload just yields no hint,
+    since the caller's except-Exception is the LAST resort, not this
+    function's contract.
+    """
+    if not isinstance(payload, dict) or payload.get("error"):
+        return None
+    parts: list[str] = []
+    clusters = ((payload.get("traceback_dedup") or {}).get("clusters")) or []
+    if clusters:
+        top = max(clusters, key=lambda c: c.get("count", 0))
+        parts.append(
+            f"{top.get('count')}x {top.get('exc_type')} traceback in last "
+            f"{int(DIAGNOSE_ENRICH_WINDOW_S // 60)}m"
+        )
+    anomalies = ((payload.get("anomaly") or {}).get("anomalies")) or []
+    if anomalies:
+        parts.append(f"{len(anomalies)} log-rate anomaly window(s)")
+    return "; ".join(parts) or None
+
+
+# ---------------------------------------------------------------------------
 # FastAPI app factory
 # ---------------------------------------------------------------------------
 
@@ -3402,6 +3444,56 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
                 await bus.shutdown()
 
     app = FastAPI(title="khonliang-bus", version="0.2.0", lifespan=lifespan)
+
+    async def _dispatch_log_operation(
+        agent: str, operation: str, args: dict, timeout: float
+    ) -> dict:
+        """Shared dispatch for the log-layer routes (design D5) — the four
+        hard-won ``/v1/logs/query`` rules, factored so ``/v1/logs/distill``
+        (and ``/v1/diagnose``'s D10 enrichment) can't drift from them:
+
+        - Target the CANONICAL singleton id first so results stay
+          deterministic if a second instance ever registers; the id is NOT
+          reserved, so verify the registration's agent_type — an unrelated
+          agent squatting on the id must not serve as 200-with-wrong-data
+          (codex R9). (For both log layers the canonical id IS the type.)
+        - ANY canonical-id failure falls back to type routing — a stale
+          crashed row fails at DISPATCH (not resolution), and a healthy
+          custom-id instance must still serve then. Type routing filters to
+          healthy, so the retry can't re-pick the stale row.
+        - Dispatch to a stale registration can RAISE, not just return an
+          error dict (a lingering WS row falls back to httpx against its
+          "ws://connected" placeholder → UnsupportedProtocol) — caught into
+          an error dict (codex R10).
+        - Any remaining error is returned for the caller's limp verdict —
+          each route names the layer below it; never a 500, never a
+          200-with-error.
+        """
+        async def _try_dispatch(msg: RequestMessage) -> dict:
+            try:
+                result = await bus.handle_request(msg)
+                return result if isinstance(result, dict) else {"result": result}
+            except Exception as e:
+                return {"error": f"dispatch failed: {e}"}
+
+        reg = bus.db.get_registration(agent)
+        result: dict | None = None
+        if reg is not None and reg.get("agent_type") == agent:
+            result = await _try_dispatch(RequestMessage(
+                agent_id=agent, operation=operation, args=args, timeout=timeout,
+            ))
+        if result is None or result.get("error"):
+            result = await _try_dispatch(RequestMessage(
+                agent_type=agent, operation=operation, args=args, timeout=timeout,
+            ))
+        return result
+
+    def _unwrap_log_result(result: dict) -> dict:
+        # Unwrap the dispatch envelope ({"result": payload, "trace_id"}) so
+        # callers get the skill payload + trace_id directly.
+        if isinstance(result, dict) and isinstance(result.get("result"), dict):
+            return {**result["result"], "trace_id": result.get("trace_id")}
+        return result
 
     # -- agent lifecycle --
 
@@ -3464,7 +3556,29 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
                 status_code=400,
                 detail=f"detail must be 'brief' or 'full', got {detail!r}",
             )
-        return await bus.diagnose(agent_id, detail=detail)
+        # bus.diagnose() computes verdict + base recommendation FIRST and is
+        # returned as-is on any enrichment failure — the verdict path is
+        # NEVER touched, structurally, not by discipline (design D10, FR
+        # hard rule). Enrichment can only APPEND to recommendation.
+        result = await bus.diagnose(agent_id, detail=detail)
+        if result.get("verdict") in ("crashed", "agent_wedged"):
+            try:
+                enrichment = await asyncio.wait_for(
+                    _dispatch_log_operation("log-distill", "logs_distill", {
+                        "agent_id": agent_id,
+                        "since": time.time() - DIAGNOSE_ENRICH_WINDOW_S,
+                        "until": None,
+                        "transforms": ["traceback_dedup", "anomaly"],
+                        "detail": "compact",
+                    }, timeout=DIAGNOSE_ENRICH_TIMEOUT_S),
+                    timeout=DIAGNOSE_ENRICH_TIMEOUT_S,
+                )
+                hint = _summarize_diagnose_enrichment(_unwrap_log_result(enrichment))
+                if hint:
+                    result["recommendation"] = f"{result['recommendation']} (distill: {hint})"
+            except Exception:
+                pass  # best-effort — distill down/slow/broken changes nothing
+        return result
 
     @app.get("/v1/agents/{agent_id}/welcome")
     def agent_welcome(agent_id: str):
@@ -4176,56 +4290,6 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
             if "not found" in error:
                 raise HTTPException(status_code=404, detail=error)
             raise HTTPException(status_code=422, detail=error)
-        return result
-
-    async def _dispatch_log_operation(
-        agent: str, operation: str, args: dict, timeout: float
-    ) -> dict:
-        """Shared dispatch for the log-layer routes (design D5) — the four
-        hard-won ``/v1/logs/query`` rules, factored so ``/v1/logs/distill``
-        can't drift from them:
-
-        - Target the CANONICAL singleton id first so results stay
-          deterministic if a second instance ever registers; the id is NOT
-          reserved, so verify the registration's agent_type — an unrelated
-          agent squatting on the id must not serve as 200-with-wrong-data
-          (codex R9). (For both log layers the canonical id IS the type.)
-        - ANY canonical-id failure falls back to type routing — a stale
-          crashed row fails at DISPATCH (not resolution), and a healthy
-          custom-id instance must still serve then. Type routing filters to
-          healthy, so the retry can't re-pick the stale row.
-        - Dispatch to a stale registration can RAISE, not just return an
-          error dict (a lingering WS row falls back to httpx against its
-          "ws://connected" placeholder → UnsupportedProtocol) — caught into
-          an error dict (codex R10).
-        - Any remaining error is returned for the caller's limp verdict —
-          each route names the layer below it; never a 500, never a
-          200-with-error.
-        """
-        async def _try_dispatch(msg: RequestMessage) -> dict:
-            try:
-                result = await bus.handle_request(msg)
-                return result if isinstance(result, dict) else {"result": result}
-            except Exception as e:
-                return {"error": f"dispatch failed: {e}"}
-
-        reg = bus.db.get_registration(agent)
-        result: dict | None = None
-        if reg is not None and reg.get("agent_type") == agent:
-            result = await _try_dispatch(RequestMessage(
-                agent_id=agent, operation=operation, args=args, timeout=timeout,
-            ))
-        if result is None or result.get("error"):
-            result = await _try_dispatch(RequestMessage(
-                agent_type=agent, operation=operation, args=args, timeout=timeout,
-            ))
-        return result
-
-    def _unwrap_log_result(result: dict) -> dict:
-        # Unwrap the dispatch envelope ({"result": payload, "trace_id"}) so
-        # callers get the skill payload + trace_id directly.
-        if isinstance(result, dict) and isinstance(result.get("result"), dict):
-            return {**result["result"], "trace_id": result.get("trace_id")}
         return result
 
     @app.get("/v1/logs/query")

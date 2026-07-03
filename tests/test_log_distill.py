@@ -381,11 +381,13 @@ def test_engine_per_transform_isolation(monkeypatch):
     assert len(results["traceback_dedup"]["clusters"]) == 1    # survivor populated
 
 
-def test_engine_phase2_and_unknown_transforms_report_not_pretend():
+def test_engine_unknown_transform_reports_not_pretend():
+    # Phase 2 is implemented now (L2 PR 2) — an empty engine (no rows pushed)
+    # still honestly no-signals per-transform rather than pretending success.
     engine = tf.TransformEngine(["anomaly", "nonsense", "traceback_dedup"])
     results, errors = engine.finish()
     by_name = {e["transform"]: e["error"] for e in errors}
-    assert "Phase 2" in by_name["anomaly"]
+    assert by_name["anomaly"] == "no rows in window for anomaly detection"
     assert by_name["nonsense"] == "unknown transform"
     assert "traceback_dedup" in results
 
@@ -453,7 +455,8 @@ def test_logs_distill_summary_shape(tmp_path):
     _, agent = _seeded(tmp_path)
     reply = agent.handle_message({
         "type": "request", "operation": "logs_distill",
-        "args": {"since": 0.0}, "correlation_id": "c-1",
+        "args": {"since": 0.0, "transforms": ["error_cluster", "traceback_dedup"]},
+        "correlation_id": "c-1",
     })
     assert reply["type"] == "response" and reply["correlation_id"] == "c-1"
     s = reply["result"]
@@ -464,6 +467,22 @@ def test_logs_distill_summary_shape(tmp_path):
     assert len(s["traceback_dedup"]["clusters"]) == 1
     # 8 raw lines → 3 output units (1 error cluster + 1 tb cluster + 1 first).
     assert s["reduction_ratio"] == pytest.approx(8 / 3)
+
+
+def test_logs_distill_default_transforms_run_all_five(tmp_path):
+    """The default (no ``transforms`` arg) now runs ALL FIVE — Phase 2 is
+    implemented — and Phase-2 folds honestly no-signal on this small
+    single-agent window rather than silently omitting themselves."""
+    _, agent = _seeded(tmp_path)
+    s = agent.skill_logs_distill({"since": 0.0})
+    assert s["transforms_run"] == ["error_cluster", "traceback_dedup"]
+    assert s["partial"] is True
+    by_name = {e["transform"]: e["error"] for e in s["errors"]}
+    assert by_name["latency_transition"] == "no duration signal in window"
+    assert by_name["correlation"] == "fewer than 2 agents in window — no cross-agent signal"
+    assert "anomaly detection" in by_name["anomaly"]
+    # Phase-1 output is untouched by Phase-2's no-signal (per-transform isolation).
+    assert len(s["error_cluster"]["clusters"]) == 1
 
 
 def test_logs_distill_respects_transform_selection_and_detail(tmp_path):
