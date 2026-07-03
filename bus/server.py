@@ -4178,6 +4178,56 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
             raise HTTPException(status_code=422, detail=error)
         return result
 
+    async def _dispatch_log_operation(
+        agent: str, operation: str, args: dict, timeout: float
+    ) -> dict:
+        """Shared dispatch for the log-layer routes (design D5) — the four
+        hard-won ``/v1/logs/query`` rules, factored so ``/v1/logs/distill``
+        can't drift from them:
+
+        - Target the CANONICAL singleton id first so results stay
+          deterministic if a second instance ever registers; the id is NOT
+          reserved, so verify the registration's agent_type — an unrelated
+          agent squatting on the id must not serve as 200-with-wrong-data
+          (codex R9). (For both log layers the canonical id IS the type.)
+        - ANY canonical-id failure falls back to type routing — a stale
+          crashed row fails at DISPATCH (not resolution), and a healthy
+          custom-id instance must still serve then. Type routing filters to
+          healthy, so the retry can't re-pick the stale row.
+        - Dispatch to a stale registration can RAISE, not just return an
+          error dict (a lingering WS row falls back to httpx against its
+          "ws://connected" placeholder → UnsupportedProtocol) — caught into
+          an error dict (codex R10).
+        - Any remaining error is returned for the caller's limp verdict —
+          each route names the layer below it; never a 500, never a
+          200-with-error.
+        """
+        async def _try_dispatch(msg: RequestMessage) -> dict:
+            try:
+                result = await bus.handle_request(msg)
+                return result if isinstance(result, dict) else {"result": result}
+            except Exception as e:
+                return {"error": f"dispatch failed: {e}"}
+
+        reg = bus.db.get_registration(agent)
+        result: dict | None = None
+        if reg is not None and reg.get("agent_type") == agent:
+            result = await _try_dispatch(RequestMessage(
+                agent_id=agent, operation=operation, args=args, timeout=timeout,
+            ))
+        if result is None or result.get("error"):
+            result = await _try_dispatch(RequestMessage(
+                agent_type=agent, operation=operation, args=args, timeout=timeout,
+            ))
+        return result
+
+    def _unwrap_log_result(result: dict) -> dict:
+        # Unwrap the dispatch envelope ({"result": payload, "trace_id"}) so
+        # callers get the skill payload + trace_id directly.
+        if isinstance(result, dict) and isinstance(result.get("result"), dict):
+            return {**result["result"], "trace_id": result.get("trace_id")}
+        return result
+
     @app.get("/v1/logs/query")
     async def logs_query(
         agent_id: str = "",
@@ -4191,41 +4241,10 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
         # — no new liveness machinery. The limp verdict is synthesized HERE
         # because only the bus knows agent_log_dir, the L0 floor callers should
         # fall back to (docs/log-agent-design.md; fr_khonliang-bus_70862caa).
-        args = {
+        result = await _dispatch_log_operation("log-agent", "log_query", {
             "agent_id": agent_id, "since": since, "until": until,
             "level": level, "pattern": pattern, "limit": limit,
-        }
-        # Target the CANONICAL singleton id first so results stay deterministic
-        # if a second instance ever registers (each tails its own filesystem);
-        # fall back to type routing for custom-id single-instance deployments.
-        # The id is NOT reserved, so verify the registration under "log-agent"
-        # actually IS one — an unrelated agent squatting on the id must not
-        # serve fleet-log queries as a 200-with-wrong-data (codex R9).
-        async def _try_dispatch(msg: RequestMessage) -> dict:
-            # Dispatch to a stale registration can RAISE, not just return an
-            # error dict (a lingering WS row falls back to httpx against its
-            # "ws://connected" placeholder → UnsupportedProtocol). This route
-            # must degrade to the limp verdict, never 500 (codex R10).
-            try:
-                result = await bus.handle_request(msg)
-                return result if isinstance(result, dict) else {"result": result}
-            except Exception as e:
-                return {"error": f"dispatch failed: {e}"}
-
-        reg = bus.db.get_registration("log-agent")
-        result: dict | None = None
-        if reg is not None and reg.get("agent_type") == "log-agent":
-            result = await _try_dispatch(RequestMessage(
-                agent_id="log-agent", operation="log_query", args=args, timeout=20.0,
-            ))
-        if result is None or result.get("error"):
-            # ANY canonical-id failure falls back to type routing — a stale
-            # crashed "log-agent" row fails at DISPATCH (not resolution), and a
-            # healthy custom-id instance must still serve then. Type routing
-            # filters to healthy, so the retry can't re-pick the stale row.
-            result = await _try_dispatch(RequestMessage(
-                agent_type="log-agent", operation="log_query", args=args, timeout=20.0,
-            ))
+        }, timeout=20.0)
         # ANY dispatch-level error means the log path can't serve this query —
         # not just "no healthy agent": a crashed-but-still-registered agent
         # yields "not connected via WebSocket" / timeouts in the window before
@@ -4244,11 +4263,33 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
                     else "L0 file logging is disabled on this bus (--log-dir)"
                 ),
             })
-        # Unwrap the dispatch envelope ({"result": payload, "trace_id"}) so
-        # callers get {lines, count, trace_id} directly.
-        if isinstance(result, dict) and isinstance(result.get("result"), dict):
-            return {**result["result"], "trace_id": result.get("trace_id")}
-        return result
+        return _unwrap_log_result(result)
+
+    @app.get("/v1/logs/distill")
+    async def logs_distill(
+        agent_id: str = "",
+        since: float = 0.0,
+        until: float | None = None,
+        transforms: str = "",
+        detail: str = "brief",
+    ):
+        # L2 passthrough (fr_khonliang-bus_331fadc8). The limp verdict points
+        # ONE layer down, not to the files: if L1 is also down, bus_logs_query's
+        # own verdict already points to L0 — each layer names the layer below
+        # it, so a caller walks down the ladder without any layer needing to
+        # know the whole ladder's health (design D5).
+        result = await _dispatch_log_operation("log-distill", "logs_distill", {
+            "agent_id": agent_id, "since": since, "until": until,
+            "transforms": [t.strip() for t in transforms.split(",") if t.strip()] or None,
+            "detail": detail,
+        }, timeout=30.0)
+        if isinstance(result, dict) and result.get("error"):
+            raise HTTPException(status_code=503, detail={
+                "error": "distill agent unreachable",
+                "cause": str(result["error"]),
+                "hint": "distill is best-effort — query raw logs via bus_logs_query",
+            })
+        return _unwrap_log_result(result)
 
     # Trust model: these routes are unauthenticated like every other bus HTTP
     # route (register / install / feedback). The network boundary is the trust
