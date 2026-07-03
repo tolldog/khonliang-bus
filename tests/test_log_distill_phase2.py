@@ -85,9 +85,8 @@ def test_latency_transition_top_k_cap_marks_omission():
         skill = f"skill{s}"
         rows += [_dur_row(s * 10 + i, skill, 100.0, float(s * 10 + i)) for i in range(2)]
         rows += [_dur_row(s * 10 + i + 2, skill, 300.0 + s, float(s * 10 + i + 2)) for i in range(2)]
-    fold2 = tf.LatencyTransitionFold(top_k=1)
-    _push_all(fold2, rows)
-    out = fold2.finish()
+    _push_all(fold, rows)
+    out = fold.finish()
     assert len(out["transitions"]) == 1
     assert out["omitted_transitions"] == 2
 
