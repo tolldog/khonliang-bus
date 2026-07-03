@@ -451,7 +451,7 @@ def test_diagnose_crashed_verdict_appends_distill_hint_on_success(client, monkey
     assert body["recommendation"].startswith("bus_start_agent('researcher-primary')")
     assert "distill:" in body["recommendation"]
     assert "4x ValueError" in body["recommendation"]
-    assert "1 log-rate anomaly" in body["recommendation"]
+    assert "1 rate anomaly" in body["recommendation"]
 
 
 def test_diagnose_wedged_recommendation_untouched_when_distill_limps(client, monkeypatch):
@@ -555,7 +555,7 @@ def test_summarize_enrichment_combines_traceback_and_anomaly():
         "traceback_dedup": {"clusters": [{"exc_type": "OSError", "count": 1}]},
         "anomaly": {"anomalies": [{}, {}]},
     })
-    assert hint == "1x OSError traceback in last 15m; 2 log-rate anomaly window(s)"
+    assert hint == "1x OSError traceback in last 15m; 2 rate anomaly window(s)"
 
 
 def test_summarize_enrichment_never_raises_on_malformed_payload():
@@ -573,7 +573,7 @@ def test_summarize_enrichment_never_raises_on_malformed_payload():
         "traceback_dedup": {"clusters": [{"count": "bad"}]},
         "anomaly": {"anomalies": [{}]},
     })
-    assert hint == "1 log-rate anomaly window(s)"
+    assert hint == "1 rate anomaly window(s)"
     # One valid ranked cluster among malformed ones still wins.
     hint = summarize({"traceback_dedup": {"clusters": [
         "garbage", {"exc_type": "Y", "count": 3},

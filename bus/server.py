@@ -3416,7 +3416,10 @@ def _summarize_diagnose_enrichment(payload: dict[str, Any] | None) -> str | None
             )
         anomalies = ((payload.get("anomaly") or {}).get("anomalies")) or []
         if isinstance(anomalies, list) and anomalies:
-            parts.append(f"{len(anomalies)} log-rate anomaly window(s)")
+            # Metric-neutral wording — AnomalyFold emits BOTH line_rate and
+            # error_rate excursions in the same list; "log-rate" mislabeled
+            # the error-rate ones (Copilot).
+            parts.append(f"{len(anomalies)} rate anomaly window(s)")
         return "; ".join(parts) or None
     except Exception:
         # Belt-and-suspenders on top of the type guards above: this is a
