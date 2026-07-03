@@ -26,7 +26,7 @@ import websockets
 
 from bus.log_agent.substrate import SqliteSubstrate
 from bus.log_distill.transforms import (
-    PHASE1_TRANSFORMS,
+    ALL_TRANSFORMS,
     TransformEngine,
     render_results,
 )
@@ -53,7 +53,11 @@ SKILLS = [
         "name": "logs_distill",
         "description": (
             "Distilled fleet-log summary over a time window: error clusters, "
-            "traceback dedup (first occurrence verbatim), reduction ratio. "
+            "traceback dedup (first occurrence verbatim), latency "
+            "transitions, per-agent rate anomalies, cross-agent coincidence "
+            "correlations, reduction ratio. All run by default; each "
+            "reports itself in errors[] when its signal isn't in the "
+            "window rather than returning an empty-but-plausible field. "
             "Best-effort acceleration — raw access is the log agent."
         ),
     },
@@ -115,7 +119,7 @@ class LogDistillAgent:
         since = float(args.get("since", 0.0))
         until = float(args["until"]) if args.get("until") is not None else None
         detail = args.get("detail") or "brief"
-        requested = list(args.get("transforms") or PHASE1_TRANSFORMS)
+        requested = list(args.get("transforms") or ALL_TRANSFORMS)
 
         # Two queries, honestly counted (design D3): one indexed window COUNT
         # for raw_line_count + one shared streaming pass for every transform.
@@ -141,10 +145,18 @@ class LogDistillAgent:
                 break
         results, errors = engine.finish()
 
+        # D7's formula: clusters + first_occurrences + transitions +
+        # correlations + anomalies. Phase-2 results carry none of the
+        # Phase-1 keys — omitting them here would silently inflate
+        # reduction_ratio (the count must track every output key, not just
+        # the ones that existed when this fold was Phase 1).
         output_units = 0
         for res in results.values():
             output_units += len(res.get("clusters", []))
             output_units += len(res.get("first_occurrences", []))
+            output_units += len(res.get("transitions", []))
+            output_units += len(res.get("correlations", []))
+            output_units += len(res.get("anomalies", []))
         summary: dict[str, Any] = {
             "window": {"since": since, "until": until, "agent_id": agent_id},
             "raw_line_count": raw_line_count,

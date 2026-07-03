@@ -1181,13 +1181,19 @@ class BusMCPAdapter:
         ) -> str:
             """Distilled fleet-log summary via the distill agent
             (fr_khonliang-bus_331fadc8): error clusters, traceback dedup with
-            verbatim first occurrences, reduction ratio.
+            verbatim first occurrences, per-skill latency transitions,
+            per-agent rate anomalies, cross-agent coincidence correlations,
+            reduction ratio.
 
             Window: agent_id + since/until (epoch seconds). ``transforms`` is
-            a comma-separated subset of error_cluster,traceback_dedup (default
-            both). ``detail``: compact=hashes+counts, brief=capped samples,
-            full=verbatim. Best-effort acceleration — when distill is down
-            the verdict points at bus_logs_query (raw is always the floor).
+            a comma-separated subset of error_cluster,traceback_dedup,
+            latency_transition,anomaly,correlation (default: all). A
+            transform whose signal isn't in the window (e.g. no parsable
+            durations, a single-agent window) reports itself in ``errors``
+            rather than an empty-but-plausible field. ``detail``:
+            compact=hashes+counts, brief=capped samples, full=verbatim.
+            Best-effort acceleration — when distill is down the verdict
+            points at bus_logs_query (raw is always the floor).
             """
             params: dict = {
                 "agent_id": agent_id, "since": since,
