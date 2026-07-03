@@ -511,3 +511,26 @@ def test_summarize_enrichment_combines_traceback_and_anomaly():
         "anomaly": {"anomalies": [{}, {}]},
     })
     assert hint == "1x OSError traceback in last 15m; 2 log-rate anomaly window(s)"
+
+
+def test_summarize_enrichment_never_raises_on_malformed_payload():
+    """Copilot: max()'s key lambda could blow up on a non-dict cluster or a
+    non-numeric count — the docstring promises 'never raises'; prove it."""
+    from bus.server import _summarize_diagnose_enrichment as summarize
+
+    assert summarize({"traceback_dedup": {"clusters": "not-a-list"}}) is None
+    assert summarize({"traceback_dedup": {"clusters": ["not-a-dict"]}}) is None
+    assert summarize({"traceback_dedup": {"clusters": [{"exc_type": "X", "count": None}]}}) is None
+    assert summarize({"traceback_dedup": {"clusters": [{"exc_type": "X", "count": "nine"}]}}) is None
+    assert summarize({"anomaly": {"anomalies": "not-a-list"}}) is None
+    # A malformed traceback part must not sink a valid anomaly part.
+    hint = summarize({
+        "traceback_dedup": {"clusters": [{"count": "bad"}]},
+        "anomaly": {"anomalies": [{}]},
+    })
+    assert hint == "1 log-rate anomaly window(s)"
+    # One valid ranked cluster among malformed ones still wins.
+    hint = summarize({"traceback_dedup": {"clusters": [
+        "garbage", {"exc_type": "Y", "count": 3},
+    ]}})
+    assert hint == "3x Y traceback in last 15m"

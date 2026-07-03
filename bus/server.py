@@ -3396,18 +3396,34 @@ def _summarize_diagnose_enrichment(payload: dict[str, Any] | None) -> str | None
     """
     if not isinstance(payload, dict) or payload.get("error"):
         return None
-    parts: list[str] = []
-    clusters = ((payload.get("traceback_dedup") or {}).get("clusters")) or []
-    if clusters:
-        top = max(clusters, key=lambda c: c.get("count", 0))
-        parts.append(
-            f"{top.get('count')}x {top.get('exc_type')} traceback in last "
-            f"{int(DIAGNOSE_ENRICH_WINDOW_S // 60)}m"
-        )
-    anomalies = ((payload.get("anomaly") or {}).get("anomalies")) or []
-    if anomalies:
-        parts.append(f"{len(anomalies)} log-rate anomaly window(s)")
-    return "; ".join(parts) or None
+    try:
+        parts: list[str] = []
+        clusters = ((payload.get("traceback_dedup") or {}).get("clusters")) or []
+        # Filter to dicts with an orderable count BEFORE max(): a malformed
+        # entry (non-dict, or count not a real number) must degrade this one
+        # part, not sink the whole hint — "never raises" is the contract
+        # (Copilot: max()'s key lambda could otherwise blow up on exactly
+        # this shape).
+        ranked = [
+            c for c in clusters
+            if isinstance(c, dict) and isinstance(c.get("count"), (int, float))
+        ]
+        if ranked:
+            top = max(ranked, key=lambda c: c["count"])
+            parts.append(
+                f"{top.get('count')}x {top.get('exc_type')} traceback in last "
+                f"{int(DIAGNOSE_ENRICH_WINDOW_S // 60)}m"
+            )
+        anomalies = ((payload.get("anomaly") or {}).get("anomalies")) or []
+        if isinstance(anomalies, list) and anomalies:
+            parts.append(f"{len(anomalies)} log-rate anomaly window(s)")
+        return "; ".join(parts) or None
+    except Exception:
+        # Belt-and-suspenders on top of the type guards above: this is a
+        # best-effort HINT for a route that already treats enrichment as
+        # optional — a malformed distill payload must never be the reason
+        # bus_diagnose fails to answer.
+        return None
 
 
 # ---------------------------------------------------------------------------
