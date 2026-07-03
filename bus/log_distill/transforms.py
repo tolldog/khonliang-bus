@@ -87,6 +87,12 @@ _ANOMALY_K = 3.0
 #: Cap on raw rows attached to one excursion (FR: don't aggregate away, but
 #: an unbounded bucket dump would defeat "distill is acceleration").
 _ANOMALY_RAW_SAMPLE_CAP = 20
+#: Bound on how many zero-rate buckets AnomalyFold will backfill across one
+#: agent's active span (~14 days of minutes) — protects against an
+#: adversarial/misconfigured window (rows years apart) materializing an
+#: unbounded dict; beyond this, that agent's stats stay sparse (pre-fix
+#: behavior) rather than gap-filled.
+_MAX_ANOMALY_BUCKET_SPAN = 20_000
 #: Absolute per-(agent, 60s-bucket) error count that counts as a "spike" for
 #: correlation's own error-signal (▸D5 — computed INSIDE this fold, never
 #: read from error_cluster's output; folds stay isolated per D4).
@@ -445,7 +451,11 @@ class AnomalyFold:
     Requires ``_MIN_ANOMALY_BUCKETS`` per agent for mean/stddev to be
     meaningful — an agent below that is simply absent from the output
     (other agents may still qualify); :class:`NoSignalError` fires only
-    when NO agent in the window ever reaches the minimum.
+    when NO agent in the window ever reaches the minimum. Quiet minutes
+    within an agent's active span are backfilled as zero-rate buckets in
+    ``finish()`` — a sparse "only buckets with rows" dict would both
+    undercount toward the minimum and bias mean/stddev toward the active
+    buckets only.
     """
 
     name = "anomaly"
@@ -504,6 +514,21 @@ class AnomalyFold:
             by_agent.setdefault(agent, {})[bucket] = {
                 "line_rate": b["total"], "error_rate": b["errors"], "sample": b["sample"],
             }
+        # Materialize zero-rate buckets across each agent's OWN active span
+        # (its first to last bucket) — a sparse dict only holding buckets
+        # that had rows silently treats "quiet minute" as "doesn't exist,"
+        # which both undercounts toward the min-bucket floor (one line at
+        # minute 0 + a burst at minute 10 looks like 2 buckets, not 11) and
+        # biases mean/stddev toward the active buckets only (Copilot P2).
+        # Bounded: an adversarial/misconfigured span (rows years apart)
+        # skips backfill for that agent rather than materializing an
+        # unbounded dict — falls back to the pre-fix sparse behavior, not a
+        # regression, just not gap-filled.
+        for agent, per_agent in by_agent.items():
+            lo, hi = min(per_agent), max(per_agent)
+            if hi - lo + 1 <= _MAX_ANOMALY_BUCKET_SPAN:
+                for b in range(lo, hi + 1):
+                    per_agent.setdefault(b, {"line_rate": 0, "error_rate": 0, "sample": []})
         if all(len(pa) < _MIN_ANOMALY_BUCKETS for pa in by_agent.values()):
             raise NoSignalError(
                 f"window too short for anomaly detection "
@@ -528,9 +553,12 @@ class CorrelationFold:
     events = per-agent error-rate spikes (computed HERE, never read from
     ``error_cluster``'s output — folds stay isolated per D4) plus textual
     reconnect/registration markers (``_RECONNECT_MARKERS``). Coincidence
-    only, never causation (FR). A single-agent window structurally cannot
-    produce a cross-agent pair — that's :class:`NoSignalError`, distinct
-    from "ran fine, found zero coincidences" (an empty list).
+    only, never causation (FR). Two structural no-signal cases, both
+    :class:`NoSignalError`, distinct from "ran fine, found zero
+    coincidences" (an empty list): fewer than 2 agents in the window, or
+    2+ agents but literally no notable events (no spikes, no reconnects)
+    anywhere to even attempt correlating (Copilot P2 — the prior version
+    conflated this with "events existed but never coincided").
     """
 
     name = "correlation"
@@ -570,6 +598,14 @@ class CorrelationFold:
                 events.add("reconnect")
             if events:
                 bucket_events.setdefault(bucket, {})[agent] = events
+        if not bucket_events:
+            # 2+ agents present, but nothing notable ever happened — there is
+            # NOTHING to attempt correlating, structurally different from
+            # "notable events existed on different agents/times and never
+            # coincided" (which legitimately returns an empty list below).
+            raise NoSignalError(
+                "no notable events (error spikes / reconnects) in window to correlate"
+            )
         pairs: dict[tuple[str, str], dict[str, Any]] = {}
         for bucket, agents in bucket_events.items():
             names = sorted(agents)

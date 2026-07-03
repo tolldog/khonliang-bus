@@ -185,6 +185,35 @@ def test_anomaly_one_agent_undersampled_does_not_block_qualifying_agent():
     assert out == {"anomalies": [], "omitted_anomalies": 0}  # flat rate, no excursion
 
 
+def test_anomaly_backfills_quiet_minutes_within_active_span():
+    """Copilot P2: one baseline line at minute 0 + a burst at minute 10
+    materialized only 2 raw buckets pre-fix — below _MIN_ANOMALY_BUCKETS
+    (3), wrongly reporting "window too short" despite an 11-minute active
+    span. Gap-filling the 9 quiet minutes in between must both clear the
+    minimum AND make the burst a real statistical excursion against a
+    correctly-sized (mostly-zero) baseline."""
+    fold = tf.AnomalyFold()
+    fold.push_row(_row("baseline", id=1, ts=0.0))
+    for k in range(60):
+        fold.push_row(_row(f"burst{k}", id=100 + k, ts=10 * 60.0 + (k % 59)))
+    out = fold.finish()  # would have raised NoSignalError pre-fix (2 raw buckets)
+    line_rate = [a for a in out["anomalies"] if a["metric"] == "line_rate"]
+    assert len(line_rate) == 1 and line_rate[0]["bucket_start_ts"] == 10 * 60
+    assert line_rate[0]["value"] == 60
+
+
+def test_anomaly_backfill_is_bounded_for_extreme_spans(monkeypatch):
+    """A pathological span (rows years apart) must not materialize an
+    unbounded dict — skip backfill for that agent past the cap rather than
+    OOM; falls back to the pre-fix sparse (not gap-filled) behavior."""
+    monkeypatch.setattr(tf, "_MAX_ANOMALY_BUCKET_SPAN", 5)
+    fold = tf.AnomalyFold()
+    fold.push_row(_row("a", id=1, ts=0.0))
+    fold.push_row(_row("b", id=2, ts=100 * 60.0))  # span of 101 buckets > cap of 5
+    with pytest.raises(tf.NoSignalError, match="window too short"):
+        fold.finish()  # only 2 RAW buckets, backfill skipped — still no signal
+
+
 # ---------------------------------------------------------------------------
 # CorrelationFold
 # ---------------------------------------------------------------------------
@@ -236,6 +265,22 @@ def test_correlation_no_coincidence_is_legit_empty_not_error():
     _push_all(fold, rows)
     out = fold.finish()  # runs fine — 2 agents present — just finds nothing
     assert out == {"correlations": [], "omitted_correlations": 0}
+
+
+def test_correlation_zero_notable_events_raises_no_signal():
+    """Copilot P2: 2+ agents present but NOTHING notable ever happened (no
+    error spikes, no reconnects) is structurally different from "notable
+    events existed but didn't coincide" — the prior version conflated both
+    into the same empty list."""
+    fold = tf.CorrelationFold()
+    rows = [
+        _row("quiet a1", id=1, ts=0.0, agent="a1", level="INFO"),
+        _row("quiet b2", id=2, ts=1.0, agent="b2", level="INFO"),
+        _row("one error a1 (below spike threshold)", id=3, ts=2.0, agent="a1", level="ERROR"),
+    ]
+    _push_all(fold, rows)
+    with pytest.raises(tf.NoSignalError, match="no notable events"):
+        fold.finish()
 
 
 def test_correlation_computes_spikes_independently_of_error_cluster_fold():
