@@ -146,15 +146,20 @@ limp verdict *with* `agent_log_dir` (which only the bus knows). The MCP tool
 - **`_331fadc8` distill (L2)**: designed below; ships as its own PRs.
 - **Later, separate FRs**: Phase-2 substrate adapters; Phase-3 bus log events.
 
+## L0/L1 out of scope (per FR)
+
+External substrate beyond the sqlite demo adapter; multi-host; substrate auth;
+distill/aggregation/anomaly detection.
+
 ---
 
-# L2 — distill (fr_khonliang-bus_331fadc8)
+## L2 — distill (fr_khonliang-bus_331fadc8)
 
 Design-invariant pass done BEFORE implementation (same discipline as L0/L1
 above), then adversarially reviewed against the landed L1 code (codex,
 gpt-5.4); confirmed flaws folded in (marked ▸D1–▸D6).
 
-## The invariant, applied to L2
+### The invariant, applied to L2
 
 Two clauses of the fleet invariant bind here, plus the distill discipline:
 
@@ -172,7 +177,7 @@ Two clauses of the fleet invariant bind here, plus the distill discipline:
 The scope test from the FR: anything that would break debugging when distill
 is removed is out of scope here and belongs in `_70862caa`.
 
-## Decisions
+### Decisions
 
 **D1 — separate process, ordinary agent.** `python -m bus.log_distill`,
 module `bus/log_distill/`, agent id `log-distill`, **explicit**
@@ -224,8 +229,8 @@ Contract additions this requires:
   almost certainly after. The output reports `effective_since` (ts of the
   first scanned row) alongside `truncated: true`, so "the window you asked
   for" vs "the window you got" is explicit.
-- ▸D3: `scan()` is **chunked keyset pagination** (`id > last_id … LIMIT batch`, a fresh
-  short-lived read transaction per batch), never one long
+- ▸D3: `scan()` is **chunked keyset pagination** (`WHERE id > :last_id ORDER BY id LIMIT :batch`,
+  a fresh short-lived read transaction per batch), never one long
   streamed read transaction — a reader snapshot held for the whole iteration
   would pin WAL checkpoint truncation while the log agent ingests on 0.5s
   sweeps, growing `substrate.db-wal` under exactly the sustained-ingest
@@ -375,7 +380,7 @@ is never touched (FR hard rule). The call is best-effort with a short
 timeout inside try/except. PR 1 stays free of consumer coupling so the
 best-effort guarantee is testable before anything consumes L2.
 
-## Invariant test (what must hold at review time)
+### Invariant test (what must hold at review time)
 
 - Distill uninstalled → the only references are the route + MCP tool, both
   degrading to the limp verdict; `bus_diagnose` verdicts unchanged;
@@ -391,7 +396,7 @@ best-effort guarantee is testable before anything consumes L2.
   `substrate_status`; the L0 files remain the floor (that failure is L1's to
   report too — distill adds no new failure mode below itself).
 
-## L2 phasing
+### L2 phasing
 
 - **PR 1 (Phase 1)**: substrate `read_only` + chunked `scan()` +
   `idx_log_lines_ts` (writer-side DDL, ▸D4); `bus/log_distill/`
@@ -404,13 +409,8 @@ best-effort guarantee is testable before anything consumes L2.
 - **Phase 3 (separate FR, later)**: opt-in `narrative=true` LLM summary,
   disabled by default, routed to local models per token economy.
 
-## L2 out of scope (per FR)
+### L2 out of scope (per FR)
 
 Substrate ownership/swap, forwarding, raw query (all `_70862caa`);
 hard-dependency consumers; alert routing; archival; LLM narrative by
 default.
-
-## Out of scope (per FR)
-
-External substrate beyond the sqlite demo adapter; multi-host; substrate auth;
-distill/aggregation/anomaly detection.
