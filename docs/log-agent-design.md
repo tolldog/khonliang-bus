@@ -164,9 +164,10 @@ Two clauses of the fleet invariant bind here, plus the distill discipline:
 2. **L2 must not degrade L1/L0** — structurally, not by discipline: no writes
    to the substrate, no scan load inside the log agent's process, no shared
    process fate, no shared deploy lifecycle.
-3. **Distill discipline** (`project_reviewer_distill_principle`): average the
-   noise, preserve the features — a 10×-outlier survives verbatim; reduction
-   is observable (`reduction_ratio`); every cap is marked, never silent.
+3. **Distill discipline** (the reviewer's distill principle, per the FR):
+   average the noise, preserve the features — a 10×-outlier survives
+   verbatim; reduction is observable (`reduction_ratio`); every cap is
+   marked, never silent.
 
 The scope test from the FR: anything that would break debugging when distill
 is removed is out of scope here and belongs in `_70862caa`.
@@ -223,15 +224,16 @@ Contract additions this requires:
   almost certainly after. The output reports `effective_since` (ts of the
   first scanned row) alongside `truncated: true`, so "the window you asked
   for" vs "the window you got" is explicit.
-- ▸D3: `scan()` is **chunked keyset pagination** (`id > last_id … LIMIT
-  batch`, a fresh short-lived read transaction per batch), never one long
+- ▸D3: `scan()` is **chunked keyset pagination** (`id > last_id … LIMIT batch`, a fresh
+  short-lived read transaction per batch), never one long
   streamed read transaction — a reader snapshot held for the whole iteration
   would pin WAL checkpoint truncation while the log agent ingests on 0.5s
   sweeps, growing `substrate.db-wal` under exactly the sustained-ingest
   conditions distill gets called in. Chunking gives up snapshot isolation
   across batches, which is fine for append-only log rows bounded by `until`.
-- ▸D4: the writer (L1) adds `CREATE INDEX IF NOT EXISTS idx_log_lines_ts ON
-  log_lines(ts)` — the existing `(agent_id, ts)` index cannot serve
+- ▸D4: the writer (L1) adds
+  `CREATE INDEX IF NOT EXISTS idx_log_lines_ts ON log_lines(ts)` — the
+  existing `(agent_id, ts)` index cannot serve
   fleet-wide window seeks or the window `COUNT`, so without it "O(n)
   streaming" would really be O(table). Backward-compatible one-line DDL,
   owned by the writer (a read-only connection can't create it); ships in
@@ -276,15 +278,17 @@ empty-but-plausible field.
 type routing, dispatch exceptions caught into the limp path, any error →
 limp verdict never 500/200-with-error) get **factored into a shared helper**
 used by both routes rather than duplicated. L2's limp verdict points **one
-layer down**, not to the files: 503
-`{"error": "distill agent unreachable", "hint": "distill is best-effort —
-query raw logs via bus_logs_query"}`. If L1 is also down, `bus_logs_query`'s
+layer down**, not to the files: a 503 whose
+detail carries `error: "distill agent unreachable"` and
+`hint: "distill is best-effort — query raw logs via bus_logs_query"`.
+If L1 is also down, `bus_logs_query`'s
 own verdict already points to the L0 files — each layer's limp verdict names
 the layer below it, so a caller walks down the ladder without any layer
 needing to know the whole ladder's health.
 
-**D6 — skills.** `logs_distill(agent_id?, since, until?, transforms?,
-detail='brief')`, `substrate_status()` (read-side view: reachable, row count,
+**D6 — skills.**
+`logs_distill(agent_id?, since, until?, transforms?, detail='brief')`,
+`substrate_status()` (read-side view: reachable, row count,
 lag), `self_test()` (read-only: scan the last hour, run the Phase-1 transforms,
 verify structure + substrate reachable — it must NOT write; the write path
 belongs to L1's self_test. ▸D6: a readable-but-stale substrate would pass a
@@ -296,15 +300,16 @@ freshness is exactly what L1's write-probe self_test is for), `health_check()`
 with boundaries ("read-only, best-effort; raw access is the log agent").
 
 **D7 — output: the FR's `DistilledLogSummary`, with these commitments.**
-- `raw_line_count` from a window COUNT; `reduction_ratio =
-  raw_line_count / max(1, output_units)` where output_units = clusters +
+- `raw_line_count` from a window COUNT;
+  `reduction_ratio = raw_line_count / max(1, output_units)` where
+  output_units = clusters +
   first_occurrences + transitions + correlations + anomalies.
 - **10×-outlier rule**: a count-1 cluster is a feature, not noise — always
   included with its sample; the first occurrence of each traceback is
   preserved **verbatim** in `traceback_first_occurrences`.
 - Caps are explicit: `error_clusters` returns top-K by count (default 50)
-  plus singletons up to K, with `omitted_clusters: n` / `omitted_singletons:
-  n` markers when a pathological window overflows — marked omission + the raw
+  plus singletons up to K, with `omitted_clusters: n` /
+  `omitted_singletons: n` markers when a pathological window overflows — marked omission + the raw
   escape hatch is the honest resolution of bounded-output vs
   preserve-everything (distill is acceleration, raw is access).
 - `detail` gates *rendering*, not retention: `compact` = hashes+counts only;
@@ -320,9 +325,9 @@ with boundaries ("read-only, best-effort; raw access is the log agent").
   per agent, ordered by `id` (= file order; see D2 — `ts` is unreliable for
   contiguity); a traceback opens at a `Traceback (most recent call last):`
   row (level=None parse-fallback rows — verified tailer behavior), continues
-  through **id-adjacent** level=None rows that are indented or `File
-  `-prefixed, and closes at the first non-indented row (the `ExcType:
-  message` line). ▸D2 **headline absorption**: a `logger.exception(...)`
+  through **id-adjacent** level=None rows that are indented or
+  `File `-prefixed, and closes at the first non-indented row (the
+  `ExcType: message` line). ▸D2 **headline absorption**: a `logger.exception(...)`
   event lands as one parsed WARNING/ERROR/CRITICAL headline row immediately
   followed by the level=None traceback body — the id-adjacent preceding
   headline is absorbed into the traceback event (rides the cluster as its
@@ -334,8 +339,9 @@ with boundaries ("read-only, best-effort; raw access is the log agent").
 - *Traceback hash*: over the frame skeleton — the ordered
   `(basename(file), funcname)` pairs + the final exception **type**. The
   message is excluded (it carries variable data); line numbers are excluded
-  (clusters must survive deploys). Cluster record: `{traceback_hash, count,
-  first_seen, last_seen, agent_ids, sample}` where sample = the exception
+  (clusters must survive deploys). Cluster record:
+  `{traceback_hash, count, first_seen, last_seen, agent_ids, sample}` where
+  sample = the exception
   line; the full first occurrence goes to `traceback_first_occurrences`.
 - *Error clustering* (non-traceback WARNING/ERROR/CRITICAL rows): template
   key = `level` + message with minimal documented masks — digit runs,
@@ -346,8 +352,8 @@ with boundaries ("read-only, best-effort; raw access is the log agent").
 **D9 — Phase-2 transforms** (designed now, shipped second):
 - *latency_transition* depends on a duration signal existing in log lines.
   That dependency is honest: if the window contains no parsable durations,
-  the transform reports `{transform: 'latency_transition', error: 'no
-  duration signal in window'}` — never a silently-empty field. If the fleet's
+  the transform reports a `latency_transition` entry in `errors` with
+  `error: 'no duration signal in window'` — never a silently-empty field. If the fleet's
   logs lack durations, adding them is a small L0/bus logging follow-up, not a
   distill workaround.
 - *anomaly*: per-agent line-rate and error-rate envelopes (rolling mean ±
