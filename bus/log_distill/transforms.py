@@ -141,7 +141,7 @@ class TracebackReassembler:
                 return events, leftovers
             # Anything else while open (a parsed row interleaved, a blank
             # line, prose) — malformed or sliced: degrade to line clustering.
-            leftovers.extend(open_tb.rows)
+            leftovers.extend(self._dump(open_tb))
             del self._open[agent]
             # fall through: the current row is processed normally below
 
@@ -166,11 +166,20 @@ class TracebackReassembler:
         ordinary rows — both fall through to line clustering."""
         leftovers: list[dict[str, Any]] = []
         for open_tb in self._open.values():
-            leftovers.extend(open_tb.rows)
+            leftovers.extend(self._dump(open_tb))
         leftovers.extend(self._pending_headline.values())
         self._open.clear()
         self._pending_headline.clear()
         return leftovers
+
+    @staticmethod
+    def _dump(open_tb: _OpenTraceback) -> list[dict[str, Any]]:
+        """An open traceback degrading to leftovers must give BACK its
+        absorbed headline — that ERROR row would otherwise vanish from
+        error clustering exactly when the incident got sliced (codex P2:
+        underreporting, not degradation)."""
+        rows = [open_tb.headline] if open_tb.headline is not None else []
+        return rows + open_tb.rows
 
     @staticmethod
     def _close(agent: str, open_tb: _OpenTraceback) -> TracebackEvent:
@@ -411,8 +420,11 @@ def render_results(results: dict[str, Any], detail: str) -> dict[str, Any]:
     for name, res in results.items():
         out = dict(res)
         if detail == "compact":
+            # "Hashes+counts only" — the KEY stays: template is to an error
+            # cluster what traceback_hash is to a traceback cluster; dropping
+            # it would leave compact output with no identifier (Copilot).
             out["clusters"] = [
-                {k: v for k, v in c.items() if k not in ("sample", "headline", "template")}
+                {k: v for k, v in c.items() if k not in ("sample", "headline")}
                 for c in res.get("clusters", [])
             ]
             if "first_occurrences" in res:

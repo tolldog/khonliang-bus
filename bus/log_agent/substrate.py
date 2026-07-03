@@ -220,15 +220,29 @@ class SqliteSubstrate:
 
         ``query()`` stays the bounded debugging surface; this is the bulk read.
         """
+        max_rows = int(max_rows)
+        if max_rows <= 0:
+            # OFFSET max(0, -1) would quietly behave like max_rows=1 (codex).
+            return
         clauses, params = self._window_clauses(since, until, agent_id)
         where = " AND ".join(clauses)
-        # Seed the start id from the TAIL of the window: the id of the
-        # max_rows-th newest row. No row there ⇒ the window fits — scan all.
+        # Seed BOTH bounds in one snapshot: the start id (the max_rows-th
+        # newest row; none there ⇒ the window fits — scan all) AND the frozen
+        # top id. Without the frozen ceiling, an open-ended `until` under
+        # sustained ingest keeps matching `id > last_id` for rows appended
+        # AFTER the seed — the scan would exceed max_rows and chase the
+        # writer's tail (codex P2).
         with self._conn() as c:
+            top = c.execute(
+                f"SELECT MAX(id) AS m FROM log_lines WHERE {where}", params
+            ).fetchone()
+            max_id = top["m"]
+            if max_id is None:
+                return  # empty window
             row = c.execute(
                 f"SELECT id FROM log_lines WHERE {where} "
                 f"ORDER BY id DESC LIMIT 1 OFFSET ?",
-                [*params, max(0, int(max_rows) - 1)],
+                [*params, max_rows - 1],
             ).fetchone()
         last_id = (row["id"] - 1) if row is not None else 0
         batch = max(1, int(batch))
@@ -236,8 +250,8 @@ class SqliteSubstrate:
             with self._conn() as c:
                 rows = c.execute(
                     f"SELECT id, ts, agent_id, level, message FROM log_lines "
-                    f"WHERE {where} AND id > ? ORDER BY id LIMIT ?",
-                    [*params, last_id, batch],
+                    f"WHERE {where} AND id > ? AND id <= ? ORDER BY id LIMIT ?",
+                    [*params, last_id, max_id, batch],
                 ).fetchall()
             if not rows:
                 return

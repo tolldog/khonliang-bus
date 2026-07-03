@@ -119,6 +119,27 @@ def test_scan_over_cap_keeps_newest_slice(tmp_path):
     assert [r["message"] for r in rows] == ["m006", "m007", "m008", "m009"]
 
 
+def test_scan_freezes_upper_bound_against_concurrent_ingest(tmp_path):
+    """Rows appended AFTER the scan seeded must not be chased (codex P2):
+    with an open-ended until, `id > last_id` alone would keep matching the
+    writer's tail and blow past max_rows under sustained ingest."""
+    s = SqliteSubstrate(tmp_path / "sub.db")
+    s.ingest([_rec(f"m{i:03d}", ts=100.0 + i) for i in range(6)])
+    it = s.scan(since=0.0, batch=2)
+    got = [next(it)["message"], next(it)["message"]]    # first batch consumed
+    s.ingest([_rec("appended-mid-scan", ts=200.0)])     # writer keeps writing
+    got += [r["message"] for r in it]
+    assert got == [f"m{i:03d}" for i in range(6)]       # frozen snapshot bound
+    assert "appended-mid-scan" not in got
+
+
+def test_scan_nonpositive_max_rows_yields_nothing(tmp_path):
+    s = SqliteSubstrate(tmp_path / "sub.db")
+    s.ingest([_rec("x")])
+    assert list(s.scan(since=0.0, max_rows=0)) == []    # not newest-1 (codex)
+    assert list(s.scan(since=0.0, max_rows=-5)) == []
+
+
 def test_scan_chunked_batches_complete_and_ordered(tmp_path):
     """▸D3: keyset pagination across many short read transactions must return
     exactly the window, in id order, with no seam duplicates/losses."""
@@ -202,6 +223,30 @@ def test_reassembly_sliced_traceback_degrades_to_leftovers():
         leftovers += lo
     leftovers += r.flush()
     assert [x["message"] for x in leftovers] == _TB_LINES[:4]
+
+
+def test_reassembly_sliced_traceback_gives_back_absorbed_headline():
+    """codex P2: a headline absorbed into a traceback that then gets sliced
+    (window boundary / row cap) must return to the leftovers — otherwise the
+    incident's actual ERROR row silently vanishes from error clustering."""
+    headline = _row("2026-07-01 10:00:00,000 w ERROR job failed",
+                    id=1, level="ERROR", ts=500.0)
+    r = tf.TracebackReassembler()
+    leftovers = []
+    for row in [headline, *_rows(_TB_LINES[:4], start_id=2)]:  # no closer
+        _, lo = r.push(row)
+        leftovers += lo
+    leftovers += r.flush()
+    assert [x["message"] for x in leftovers] == [headline["message"], *_TB_LINES[:4]]
+
+    # Same rule on the mid-stream abort path (a parsed row interleaves).
+    r = tf.TracebackReassembler()
+    leftovers = []
+    for row in [headline, *_rows(_TB_LINES[:3], start_id=2),
+                _row("2026-07-01 10:00:09,000 w INFO next tick", id=9, level="INFO")]:
+        _, lo = r.push(row)
+        leftovers += lo
+    assert leftovers[0]["message"] == headline["message"]
 
 
 def test_traceback_hash_ignores_lines_and_messages_keeps_frames_and_type():
@@ -353,6 +398,9 @@ def test_render_detail_gates_rendering_not_retention():
 
     compact = tf.render_results(results, "compact")
     assert "sample" not in compact["error_cluster"]["clusters"][0]
+    # The cluster KEY survives compact — template is to an error cluster what
+    # traceback_hash is to a traceback cluster (Copilot).
+    assert compact["error_cluster"]["clusters"][0]["template"]
     assert compact["traceback_dedup"]["first_occurrences"] == []
     assert compact["traceback_dedup"]["first_occurrences_omitted"] == 1
 
@@ -535,9 +583,12 @@ def test_distill_route_skips_squatter_and_falls_back_to_type(client, tmp_path, m
     import bus.server as srv
     from bus.db import BusDB
 
-    BusDB(str(tmp_path / "bus.db")).register_agent(
-        "log-distill", "researcher", callback_url="", pid=999999
-    )
+    db = BusDB(str(tmp_path / "bus.db"))
+    db.register_agent("log-distill", "researcher", callback_url="", pid=999999)
+    # Precondition pin: the squatter row IS in the db the client's app uses —
+    # without this, calls == ["type"] would also pass with no row at all
+    # (Copilot), proving nothing about the skip logic.
+    assert db.get_registration("log-distill")["agent_type"] == "researcher"
     calls: list[str] = []
 
     async def _fake_handle(self, req):
@@ -557,14 +608,20 @@ def test_distill_route_survives_raising_dispatch(client, tmp_path, monkeypatch):
     BusDB(str(tmp_path / "bus.db")).register_agent(
         "log-distill", "log-distill", callback_url="ws://connected", pid=999999
     )
+    calls: list[str] = []
 
     async def _always_raises(self, req):
+        calls.append("canonical" if req.agent_id == "log-distill" else "type")
         raise RuntimeError("Unsupported protocol 'ws'")
 
     monkeypatch.setattr(srv.BusServer, "handle_request", _always_raises)
     r = client.get("/v1/logs/distill", params={"since": 0.0})
     assert r.status_code == 503                 # limp verdict, never a 500
     assert "dispatch failed" in r.json()["detail"]["cause"]
+    # The registration WAS consulted: canonical-id dispatch raised first,
+    # then the type-routing fallback raised too (pins that the row landed
+    # in the db the app reads — Copilot).
+    assert calls == ["canonical", "type"]
 
 
 def test_logs_query_route_still_limps_after_refactor(client, tmp_path):
