@@ -243,12 +243,6 @@ until the log agent restarts and recovers it. Distill then reports the
 substrate unreachable — honest best-effort degradation, and the same
 incident already has L1 down, so the caller is on the L0 floor anyway.
 
-Known read-only edge, accepted: if the writer crashed leaving the WAL
-needing recovery, a `mode=ro` connection gets `SQLITE_READONLY_RECOVERY`
-until the log agent restarts and recovers it. Distill then reports the
-substrate unreachable — honest best-effort degradation, and the same
-incident already has L1 down, so the caller is on the L0 floor anyway.
-
 **D3 — stateless, on-demand, pure.** No background pipeline, no derived
 tables, no distill state anywhere. `logs_distill` computes every requested
 transform in one shared streaming pass over `scan()` per call, plus one
