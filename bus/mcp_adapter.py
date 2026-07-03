@@ -1171,6 +1171,44 @@ class BusMCPAdapter:
                 body = {"error": r.text[:500]}
             return json.dumps(body, indent=2)
 
+        @mcp.tool()
+        async def bus_logs_distill(
+            agent_id: str = "",
+            since: float = 0.0,
+            until: float | None = None,
+            transforms: str = "",
+            detail: str = "brief",
+        ) -> str:
+            """Distilled fleet-log summary via the distill agent
+            (fr_khonliang-bus_331fadc8): error clusters, traceback dedup with
+            verbatim first occurrences, reduction ratio.
+
+            Window: agent_id + since/until (epoch seconds). ``transforms`` is
+            a comma-separated subset of error_cluster,traceback_dedup (default
+            both). ``detail``: compact=hashes+counts, brief=capped samples,
+            full=verbatim. Best-effort acceleration — when distill is down
+            the verdict points at bus_logs_query (raw is always the floor).
+            """
+            params: dict = {
+                "agent_id": agent_id, "since": since,
+                "transforms": transforms, "detail": detail,
+            }
+            if until is not None:
+                params["until"] = until
+            # Raw request (not _get) so the 503 limp verdict's detail survives —
+            # same rationale as bus_logs_query.
+            try:
+                r = await adapter._async_http.get(
+                    f"{adapter.bus_url}/v1/logs/distill", params=params
+                )
+            except httpx.HTTPError as e:
+                return json.dumps({"error": f"bus unreachable: {e}"}, indent=2)
+            try:
+                body = r.json()
+            except ValueError:
+                body = {"error": r.text[:500]}
+            return json.dumps(body, indent=2)
+
         # Read-side ``bus_artifact_*`` MCP tools were retired with
         # khonliang-store Phase 4c (`fr_khonliang-bus_9151395d`).
         # The store agent now owns the canonical artifact read

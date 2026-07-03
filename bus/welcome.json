@@ -24,7 +24,8 @@
       "bus_learnings_list"
     ],
     "logs": [
-      "bus_logs_query"
+      "bus_logs_query",
+      "bus_logs_distill"
     ],
     "lifecycle": [
       "bus_start_agent",
