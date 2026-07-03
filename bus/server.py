@@ -3407,6 +3407,10 @@ def _summarize_diagnose_enrichment(payload: dict[str, Any] | None) -> str | None
         ranked = [
             c for c in clusters
             if isinstance(c, dict) and isinstance(c.get("count"), (int, float))
+            # A missing/None exc_type would render as the confusing
+            # "3x None traceback…" — require a real, non-empty string
+            # (Copilot), same discipline as the count check above.
+            and isinstance(c.get("exc_type"), str) and c.get("exc_type")
         ]
         if ranked:
             top = max(ranked, key=lambda c: c["count"])

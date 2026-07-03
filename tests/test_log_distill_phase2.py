@@ -579,3 +579,19 @@ def test_summarize_enrichment_never_raises_on_malformed_payload():
         "garbage", {"exc_type": "Y", "count": 3},
     ]}})
     assert hint == "3x Y traceback in last 15m"
+
+
+def test_summarize_enrichment_rejects_missing_or_empty_exc_type():
+    """Copilot round 4: a count-valid cluster missing exc_type must not
+    render as the confusing "3x None traceback…" — same discipline as the
+    count filter, now applied to exc_type too."""
+    from bus.server import _summarize_diagnose_enrichment as summarize
+
+    assert summarize({"traceback_dedup": {"clusters": [{"count": 3}]}}) is None
+    assert summarize({"traceback_dedup": {"clusters": [{"count": 3, "exc_type": None}]}}) is None
+    assert summarize({"traceback_dedup": {"clusters": [{"count": 3, "exc_type": ""}]}}) is None
+    # A missing-exc_type cluster is skipped; a valid one alongside it still wins.
+    hint = summarize({"traceback_dedup": {"clusters": [
+        {"count": 9, "exc_type": None}, {"count": 3, "exc_type": "ValueError"},
+    ]}})
+    assert hint == "3x ValueError traceback in last 15m"
