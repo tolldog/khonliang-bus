@@ -71,11 +71,26 @@ class BoundedText:
     end_line: int | None = None
 
 
+class ArtifactWritesFenced(RuntimeError):
+    """The operator has disabled new writes to the legacy artifact store."""
+
+
 class ArtifactStore:
     """Store artifact metadata/content and provide bounded text views."""
 
-    def __init__(self, db: BusDB):
+    def __init__(self, db: BusDB, *, write_fence: bool = False):
         self.db = db
+        self._write_fenced = write_fence
+        self._write_lock = threading.Lock()
+
+    def fence_writes(self) -> None:
+        """Enable the fence and wait for any active insert to commit."""
+        with self._write_lock:
+            self._write_fenced = True
+
+    def require_writes_unfenced(self) -> None:
+        if self._write_fenced:
+            raise ArtifactWritesFenced("Bus artifact writes are fenced for migration")
 
     def create(
         self,
@@ -102,6 +117,7 @@ class ArtifactStore:
         ``distill`` / ``distill_many`` paths so a generic caller cannot
         plant a row that would later satisfy the cache-hit lookup.
         """
+        self.require_writes_unfenced()
         if kind == _DISTILLATION_KIND:
             raise ValueError(
                 f"kind={_DISTILLATION_KIND!r} is reserved; use distill() / distill_many()"
@@ -146,7 +162,8 @@ class ArtifactStore:
             raise ValueError(
                 f"content exceeds maximum size of {MAX_ARTIFACT_BYTES} bytes"
             )
-        with self.db.conn() as c:
+        with self._write_lock, self.db.conn() as c:
+            self.require_writes_unfenced()
             c.execute(
                 """
                 INSERT INTO artifacts (
@@ -362,6 +379,7 @@ class ArtifactStore:
                         "digest": self._content(cached["id"]),
                     }
 
+            self.require_writes_unfenced()
             content = self._content(artifact_id)
             digest = _distill_text(content, mode=mode, purpose=purpose, max_chars=max_chars)
             distilled = self._create(
@@ -447,6 +465,7 @@ class ArtifactStore:
         max_chars: int = 8000,
     ) -> dict[str, Any]:
         """Distill several artifacts into one bounded handoff artifact."""
+        self.require_writes_unfenced()
         if not artifact_ids:
             raise ValueError("artifact_ids is required")
         sections = []
