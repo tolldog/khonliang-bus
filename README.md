@@ -231,21 +231,19 @@ clear the journal, or swap in a restored database between snapshots.
 
 ## MCP Response Budgets
 
-The MCP adapter wraps agent responses in bounded envelopes by default. Envelope
-fields include:
+Dynamic MCP skill and flow replies contain either one inline `content` value
+or, for overflow, an `omitted` marker and a `refs` entry with the stored
+artifact ID. Retrieve the artifact in pages with `store-primary.artifact_get`.
+Unconfirmed writes return a typed error and may include a short, explicitly
+truncated text excerpt; they never advertise an artifact.
 
-- `ok` / `status`
-- `summary`
-- `findings`
-- `refs` and `artifact_ids`
-- `suggested_next_actions`
-- `truncated` / `omitted`
-- `metrics.raw_bytes`, `metrics.raw_chars`, and `metrics.inline_budget_chars`
-
-Default inline budget is 8,000 characters. Non-high-detail calls are capped at
-16,000 characters even if a caller requests more with `_response_budget_chars`.
-Callers can pass `_allow_high_detail: true` for explicit inspection, but large
-outputs should still be retrieved through artifact helpers.
+`_response_budget_chars` limits the complete model-facing JSON text, including
+envelope fields, references, errors, and JSON escaping. The JSON is ASCII so
+its character and byte counts agree. The default is 8,000, capped at 16,000
+unless `_allow_high_detail` is the JSON boolean `true` (cap: 64,000).
+If neither inline content nor a reference can fit, the reply is
+`{"error":"budget"}`. A limit below the 18-byte error frame is rejected before
+dispatch, with that same fixed error and no caller data.
 
 Agent authors should treat `detail` like this:
 

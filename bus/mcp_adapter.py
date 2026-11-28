@@ -44,9 +44,15 @@ import httpx
 from mcp.server.fastmcp import Context, FastMCP
 
 from bus.response_envelope import (
-    build_response_envelope,
-    dumps_envelope,
-    dumps_store_failure,
+    BUDGET_ERROR,
+    MIN_ARTIFACT_BYTES,
+    MIN_RESPONSE_BYTES,
+    ResponseBudget,
+    dumps_artifact_ref,
+    dumps_error,
+    dumps_inline,
+    dumps_request_error,
+    dumps_storage_failure,
     extract_response_budget,
     serialize_result,
 )
@@ -1583,8 +1589,10 @@ class BusMCPAdapter:
         # legacy in-args hint convention. FastMCP forbids underscore-
         # prefixed parameter names, so the schema-level kwarg drops the
         # underscore that the in-args hint still carries.
+        # No return annotation: FastMCP must not duplicate the serialized
+        # envelope into a separate structuredContent result.
         @self.mcp.tool(name=tool_name, description=description or f"{agent_id} skill: {skill_name}")
-        async def _skill_proxy(args: str = "{}", mcp_timeout: int | None = None) -> str:
+        async def _skill_proxy(args: str = "{}", mcp_timeout: int | None = None):
             """Route to bus agent. Pass args as JSON string.
 
             ``mcp_timeout`` (seconds): override the adapter's default
@@ -1594,22 +1602,24 @@ class BusMCPAdapter:
             """
             try:
                 parsed_args = json.loads(args) if isinstance(args, str) else args
-            except json.JSONDecodeError:
-                return f"error: invalid JSON args: {args}"
+            except (ValueError, RecursionError):
+                return dumps_error("invalid_args")
             if not isinstance(parsed_args, dict):
-                return "error: args must be a JSON object"
+                return dumps_error("invalid_args")
             budget = extract_response_budget(parsed_args)
+            if budget.max_chars < MIN_RESPONSE_BYTES:
+                return BUDGET_ERROR
             timeout = adapter._resolve_timeout(mcp_timeout, parsed_args)
 
             result = await adapter._async_request(
                 agent_id, skill_name, parsed_args, timeout=timeout,
             )
-            if "error" in result:
-                return adapter._format_error(result)
+            if not isinstance(result, dict) or "error" in result or "result" not in result:
+                return dumps_request_error(result, budget=budget)
             return await adapter._format_tool_result(
                 producer=agent_id,
                 operation=skill_name,
-                result=result.get("result", ""),
+                result=result["result"],
                 budget=budget,
                 store_backend=result.get("artifacts_backend") == "store",
             )
@@ -1643,7 +1653,7 @@ class BusMCPAdapter:
         description = flow.get("description", "") or f"Collaborative flow: {flow_name}"
 
         @self.mcp.tool(name=tool_name, description=description)
-        async def _flow_proxy(args: str = "{}", mcp_timeout: int | None = None) -> str:
+        async def _flow_proxy(args: str = "{}", mcp_timeout: int | None = None):
             """Execute a collaborative flow. Pass args as JSON string.
 
             ``mcp_timeout`` (seconds): caps the adapter→bus transport AND
@@ -1656,11 +1666,13 @@ class BusMCPAdapter:
             """
             try:
                 parsed_args = json.loads(args) if isinstance(args, str) else args
-            except json.JSONDecodeError:
-                return f"error: invalid JSON args: {args}"
+            except (ValueError, RecursionError):
+                return dumps_error("invalid_args")
             if not isinstance(parsed_args, dict):
-                return "error: args must be a JSON object"
+                return dumps_error("invalid_args")
             budget = extract_response_budget(parsed_args)
+            if budget.max_chars < MIN_RESPONSE_BYTES:
+                return BUDGET_ERROR
             timeout = adapter._resolve_timeout(mcp_timeout, parsed_args)
 
             flow_body: dict[str, Any] = {"flow_id": flow_name, "args": parsed_args}
@@ -1672,12 +1684,12 @@ class BusMCPAdapter:
                 flow_body,
                 http_timeout=(timeout or adapter.default_timeout_s) + 5.0,
             )
-            if "error" in result:
-                return adapter._format_error(result)
+            if not isinstance(result, dict) or "error" in result or "result" not in result:
+                return dumps_request_error(result, budget=budget)
             return await adapter._format_tool_result(
                 producer="flow",
                 operation=flow_name,
-                result=result.get("result", ""),
+                result=result["result"],
                 budget=budget,
                 store_backend=result.get("artifacts_backend") == "store",
             )
@@ -1733,19 +1745,6 @@ class BusMCPAdapter:
         in_args = self._pop_timeout_hint(args)
         top = self._coerce_timeout(top_level, "mcp_timeout")
         return top if top is not None else in_args
-
-    def _format_error(self, result: dict) -> str:
-        """Render a bus error dict as a non-empty MCP string. Preserves the
-        ``timed_out`` marker and trace_id (when present) so callers can tell
-        a transport truncation apart from a skill-level failure."""
-        parts: list[str] = [f"error: {result.get('error', 'unknown error')}"]
-        if result.get("timed_out"):
-            parts.append("timed_out=true")
-            if (timeout_s := result.get("timeout_s")) is not None:
-                parts.append(f"timeout_s={timeout_s}")
-        if (trace_id := result.get("trace_id")):
-            parts.append(f"trace_id={trace_id}")
-        return " ".join(parts)
 
     # -- HTTP helpers --
 
@@ -1828,6 +1827,8 @@ class BusMCPAdapter:
             if http_timeout is not None:
                 kwargs["timeout"] = httpx.Timeout(http_timeout)
             r = await self._async_http.post(f"{self.bus_url}{path}", **kwargs)
+            if path == "/v1/artifacts":
+                r.raise_for_status()
             return r.json()
         except httpx.TimeoutException as e:
             effective = http_timeout if http_timeout is not None else self.default_timeout_s
@@ -1864,57 +1865,43 @@ class BusMCPAdapter:
         producer: str,
         operation: str,
         result: Any,
-        budget,
+        budget: ResponseBudget,
         store_backend: bool = False,
     ) -> str:
         """Return a bounded envelope for dynamic skill and flow outputs."""
-        text, content_type = serialize_result(result)
-        artifact = None
-        if len(text) > budget.max_chars:
-            fields = {
-                "kind": "tool_result",
-                "title": f"{producer}.{operation} result",
-                "content": text,
-                "producer": producer,
-                "content_type": content_type,
-                "metadata": {
-                    "operation": operation,
-                    "mcp_tool": f"{producer}.{operation}",
-                },
-            }
-            if store_backend:
-                from khonliang_bus.store_client import StoreClient, StoreError, StoreUnavailable
+        try:
+            encoded, content_type = serialize_result(result)
+        except (ValueError, TypeError, RecursionError):
+            return dumps_error("invalid_result", budget=budget)
+        inline = dumps_inline(encoded, budget)
+        if inline is not None:
+            return inline
+        if budget.max_chars < MIN_ARTIFACT_BYTES:
+            return BUDGET_ERROR
 
-                try:
-                    artifact = await StoreClient(self).artifact_create(**fields)
-                except StoreUnavailable:
-                    return dumps_store_failure("store_unavailable", text, budget=budget)
-                except StoreError as exc:
-                    return dumps_store_failure(f"store_{exc.code}", text, budget=budget)
-            else:
-                artifact = await self._async_post("/v1/artifacts", fields)
-            if artifact and "error" in artifact:
-                logger.warning(
-                    "Failed to store artifact for %s.%s: %s",
-                    producer,
-                    operation,
-                    artifact["error"],
-                )
-                artifact = None
+        fields = {
+            "kind": "tool_result",
+            "title": f"{producer}.{operation} result",
+            "content": result if isinstance(result, str) else encoded,
+            "producer": producer,
+            "content_type": content_type,
+            "metadata": {"operation": operation, "mcp_tool": f"{producer}.{operation}"},
+        }
+        if store_backend:
+            from khonliang_bus.store_client import StoreClient, StoreError
 
-        envelope = build_response_envelope(
-            ok=True,
-            status="ok",
-            producer=producer,
-            operation=operation,
-            text=text,
-            budget=budget,
-            artifact=artifact,
-            store_backend=store_backend,
-            content_type=content_type,
-            value=result,  # keep structured results structured (no line-fragmenting)
-        )
-        return dumps_envelope(envelope)
+            try:
+                artifact = await StoreClient(self).artifact_create(**fields)
+            except StoreError as exc:
+                return dumps_storage_failure(f"store_{exc.code}", result, budget=budget)
+        else:
+            artifact = await self._async_post("/v1/artifacts", fields)
+        if isinstance(artifact, dict) and "error" not in artifact and "detail" not in artifact:
+            ref = dumps_artifact_ref(artifact.get("id"), budget=budget)
+            if ref is not None:
+                return ref
+        logger.warning("Unconfirmed artifact write for %s.%s", producer, operation)
+        return dumps_storage_failure("artifact_storage_failed", result, budget=budget)
 
 
 # ---------------------------------------------------------------------------
