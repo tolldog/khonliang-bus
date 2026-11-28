@@ -12,6 +12,7 @@ Endpoints organized by concern:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import math
@@ -31,7 +32,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from bus.artifacts import ArtifactStore, view_response
+from bus.artifacts import ArtifactStore, ArtifactWritesFenced, view_response
 from bus.db import BusDB
 from bus.flows import FlowEngine
 from bus.orchestrator import Orchestrator
@@ -468,7 +469,8 @@ class BusServer:
         except (TypeError, ValueError):
             self._agent_log_max_bytes = 50_000_000
         self.flow_engine = FlowEngine(db, self._http)
-        self.artifacts = ArtifactStore(db)
+        artifact_config = self.config.get("artifacts") or {}
+        self.artifacts = ArtifactStore(db, write_fence=artifact_config.get("write_fence", False))
         self.orchestrator = Orchestrator(
             db, self._http,
             ollama_url=self.config.get("ollama_url", "http://localhost:11434"),
@@ -1597,6 +1599,9 @@ class BusServer:
     async def handle_request(self, req: RequestMessage) -> dict:
         trace_id = req.trace_id or f"t-{uuid.uuid4().hex[:8]}"
 
+        if req.async_mode:
+            self.artifacts.require_writes_unfenced()
+
         if req.response_mode not in VALID_RESPONSE_MODES:
             return {"error": f"invalid response_mode: {req.response_mode!r}. Must be one of {VALID_RESPONSE_MODES}", "trace_id": trace_id}
 
@@ -1662,6 +1667,10 @@ class BusServer:
         # gets a failed dispatch against its (dead) callback rather than a clean
         # no-healthy; type-based routing still excludes it via reconcile_liveness.
         agent_id = reg["id"]
+
+        # Lazy launch can yield to the admin fence after the initial check.
+        if req.async_mode:
+            self.artifacts.require_writes_unfenced()
 
         # Record trace (include args for push-back replay)
         self.db.record_trace_step(trace_id, step=1, agent_id=agent_id, operation=req.operation, args=req.args)
@@ -3468,6 +3477,13 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
 
     app = FastAPI(title="khonliang-bus", version="0.2.0", lifespan=lifespan)
 
+    @app.exception_handler(ArtifactWritesFenced)
+    async def artifact_writes_fenced(_request: Request, exc: ArtifactWritesFenced):
+        return JSONResponse(
+            status_code=503,
+            content={"error": {"code": "artifact_writes_fenced", "message": str(exc)}},
+        )
+
     async def _dispatch_log_operation(
         agent: str, operation: str, args: dict, timeout: float
     ) -> dict:
@@ -4183,6 +4199,21 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
         return bus.get_interaction_matrix()
 
     # -- artifacts --
+
+    @app.post("/v1/admin/artifacts/write-fence")
+    async def fence_artifact_writes(request: Request):
+        token = os.environ.get("KHONLIANG_BUS_ARTIFACT_ADMIN_TOKEN")
+        if not token:
+            raise HTTPException(status_code=403, detail="artifact admin endpoint disabled")
+        authorization = request.headers.get("authorization", "")
+        if not hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
+            raise HTTPException(status_code=401, detail="invalid artifact admin token")
+        # Same event loop as async admission: no new task can be admitted
+        # between this check and enabling the fence.
+        if any(not task.done() for task in bus._async_request_tasks):
+            raise HTTPException(status_code=409, detail="drain pending async requests first")
+        bus.artifacts.fence_writes()
+        return {"write_fence": True}
 
     @app.post("/v1/artifacts")
     def create_artifact(req: ArtifactCreateRequest):

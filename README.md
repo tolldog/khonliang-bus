@@ -149,6 +149,61 @@ on the bus until store grows an equivalent (Phase 5 territory).
 Use artifacts instead of inlining raw pytest output, full command stdout/stderr,
 large diffs, large FR lists, or full file contents.
 
+### Operator-only Store migration
+
+Start this Bus release against the source database once before exporting; that
+initializes the artifact mutation journal. Run the exporter locally with
+filesystem access to the database and its WAL files. The export is read-only
+and contains the **full artifact bodies**, not the bounded HTTP views. Keep
+both the database and exports private.
+
+```bash
+python -m bus.artifact_export --db data/bus.db --out /private/migration/baseline
+python -m bus.artifact_export --db data/bus.db --out /private/migration/delta \
+  --since-watermark '<baseline manifest watermark>'
+```
+
+Run the delta command only after fencing writes. Stop artifact producers and
+drain outstanding async requests, then restart Bus with `--artifact-write-fence`
+(app config `artifacts: {write_fence: true}`). Alternatively, on a trusted
+listener set `KHONLIANG_BUS_ARTIFACT_ADMIN_TOKEN` at startup and send
+`POST /v1/admin/artifacts/write-fence` with `Authorization: Bearer <token>`.
+That route is disabled without a token and refuses with HTTP 409 if async
+requests are still pending. It waits for active artifact inserts to finish
+before acknowledging. The HTTP fence lasts until restart; keep the startup
+flag configured to stay fenced across restarts. Use only one Bus process
+against the source DB and don't modify it directly. New artifact writes
+(including distillation misses and new async requests) return HTTP 503 with
+`error.code: artifact_writes_fenced`; reads and existing cache hits still work.
+
+Each invocation uses one SQLite read snapshot, writes batches of up to 100
+JSONL rows, and only publishes its output directory when all selected rows
+verify. The destination must be new or empty, with an existing parent. Each
+row contains Store import fields, including Base64 of the original payload,
+size and SHA-256; legacy trace and content type are preserved. Additional
+SQLite columns, if any, go into `extra` (`{"$sqlite_blob_b64":"..."}` encodes a
+SQLite BLOB there). `manifest.json` lists batch row counts, byte totals for the
+decoded bodies, and SHA-256 of each JSONL file as written.
+
+`--limit N` caps the invocation; if `has_more` is true, resume into a new
+directory with `--after-id` set to the manifest's `high_water_id` (last emitted
+ID), keeping `--since-watermark` unchanged for a resumed delta. Store import
+should verify the batch digest and treat only identical rows as safe replays.
+Each invocation opens a new snapshot. If resuming a live baseline, keep the
+**first** baseline's `watermark` for the final delta: rows inserted behind
+the ID cursor will then be included, and any overlap is a safe replay if
+identical.
+
+The watermark is separate from the ID cursor. It tracks SQLite `rowid`
+plus the mutation-journal position and snapshot row count. Bus never
+updates or deletes artifact rows in production; even an expired
+distillation produces a new row and cache hits don't refresh TTL.
+`rowid` catches new inserts regardless of ID order, timestamp ties or clock
+skew. Post-baseline updates, replacements and deletions are logged
+transactionally and cause the delta to fail rather than skip changed rows.
+Use the same database throughout; do not run `VACUUM`, rebuild the table,
+clear the journal, or swap in a restored database between snapshots.
+
 ## MCP Response Budgets
 
 The MCP adapter wraps agent responses in bounded envelopes by default. Envelope

@@ -222,6 +222,29 @@ CREATE TABLE IF NOT EXISTS artifacts (
     ttl              TEXT
 );
 
+-- Artifact creates are append-only in Bus. Detect violations transactionally
+-- so a rowid-based migration never silently skips an update or deletion.
+CREATE TABLE IF NOT EXISTS artifact_export_mutations (
+    seq         INTEGER PRIMARY KEY,
+    artifact_id TEXT NOT NULL,
+    action      TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS artifacts_export_log_update AFTER UPDATE ON artifacts
+BEGIN
+    INSERT INTO artifact_export_mutations(artifact_id, action) VALUES (OLD.id, 'update');
+END;
+CREATE TRIGGER IF NOT EXISTS artifacts_export_log_delete AFTER DELETE ON artifacts
+BEGIN
+    INSERT INTO artifact_export_mutations(artifact_id, action) VALUES (OLD.id, 'delete');
+END;
+-- SQLite's REPLACE may suppress DELETE triggers; record identity collisions
+-- in the same transaction. A rejected duplicate rolls this entry back.
+CREATE TRIGGER IF NOT EXISTS artifacts_export_log_replace BEFORE INSERT ON artifacts
+WHEN EXISTS (SELECT 1 FROM artifacts WHERE id = NEW.id)
+BEGIN
+    INSERT INTO artifact_export_mutations(artifact_id, action) VALUES (NEW.id, 'replace');
+END;
+
 CREATE INDEX IF NOT EXISTS idx_artifacts_session ON artifacts(session_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_artifacts_kind ON artifacts(kind, created_at);
 CREATE INDEX IF NOT EXISTS idx_artifacts_producer ON artifacts(producer, created_at);
