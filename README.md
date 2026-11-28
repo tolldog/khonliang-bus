@@ -76,6 +76,27 @@ Keep these local-only:
 Shared contracts and defaults should be documented in this repo or
 `khonliang-bus-lib`, not encoded in local config files.
 
+### TCP access from other machines
+
+By default TCP listens only on `127.0.0.1` (port `8787` unless overridden).
+The local Unix socket is unchanged. A non-loopback bind requires `--host`;
+`KHONLIANG_BUS_LISTEN` can override the port but cannot opt in on its own.
+
+On production **tolltop**, before rolling out this default, use
+`sudo systemctl edit khonliang-bus.service`. Under `[Service]`, add a blank
+`ExecStart=` to clear the original and copy the existing `ExecStart` command
+with `--host 0.0.0.0` appended. Keep the existing interpreter, port, database,
+and other flags. If `KHONLIANG_BUS_LISTEN` is set, unset it or use a port-only
+value such as `:8788`; a non-loopback host in that variable must match `--host`.
+Reload systemd and restart the unit. This keeps both localhost clients and
+existing cross-machine clients on their current URLs.
+
+The bus does not authenticate control-plane requests. Restrict access to the
+TCP port with the host firewall to trusted clients on a private, authenticated
+network (for example, a Tailscale tailnet with access controls). If GitHub
+webhooks need public ingress, proxy only `POST /v1/webhooks/github`, not the
+control plane or the whole bus port.
+
 ## Current Architecture
 
 ```text

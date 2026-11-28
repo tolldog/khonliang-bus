@@ -8,6 +8,7 @@ idle-shutdown reaper + start_only flag (AC#4) are Phase 2.
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import pytest
 
@@ -44,8 +45,8 @@ def _bus(tmp_path, **cfg) -> BusServer:
 
 
 def _install(db: BusDB, agent_id: str, agent_type: str = "test") -> None:
-    db.install_agent(agent_id=agent_id, agent_type=agent_type, command="/bin/true",
-                     args=[], cwd="/tmp", config="/tmp/c.yaml")
+    db.install_agent(agent_id=agent_id, agent_type=agent_type, command=sys.executable,
+                     args=["-c", "pass"], cwd="/tmp", config="/tmp/c.yaml")
 
 
 def _patch_launch(bus: BusServer, register: bool = True):

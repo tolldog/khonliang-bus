@@ -23,7 +23,7 @@ All resolved from bus config (`config/bus.yaml`), with env fallbacks:
 
 ### Security posture
 
-The bus binds `0.0.0.0` with no auth, and these routes wield an
+The HTTP listener has no authentication, and these routes wield an
 `admin:repo_hook` write token. So the whole **token-backed** surface
 (install / repair / audit / fleet) is gated behind `github_webhook_admin` —
 the same opt-in posture as the provenance disclosure flag. Leave it **off**

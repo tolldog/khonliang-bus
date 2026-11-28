@@ -363,7 +363,7 @@ def test_http_register_without_launch_fields_still_works(client):
 
 # ---------------------------------------------------------------------------
 # Redact-sensitive flag (Copilot R1 #1: information disclosure on
-# unauthenticated 0.0.0.0 listener)
+# an unauthenticated HTTP listener)
 # ---------------------------------------------------------------------------
 
 
@@ -435,8 +435,8 @@ def _register_canonical_via_http(c) -> None:
 
 
 def test_rest_endpoint_redacts_by_default(tmp_path):
-    """Default HTTP behavior is redacted: an unauthenticated 0.0.0.0
-    listener must not leak host/source metadata to network peers.
+    """Default HTTP behavior is redacted: an unauthenticated HTTP listener
+    must not leak host/source metadata to peers that can reach it.
     Operators on local-trusted hosts opt INTO disclosure (see next test).
 
     Closes Copilot R2 on PR #34: redact-by-default is the correct stance
@@ -509,7 +509,7 @@ def test_rest_endpoint_unknown_agent_safe_either_way(tmp_path):
 def test_main_cli_flag_disclose_full_off_by_default(monkeypatch):
     """Without --provenance-disclose-full or the env var, the parsed args
     leave the flag False — matches the safe-by-default rule for the HTTP
-    route on an unauthenticated 0.0.0.0 listener.
+    route on an unauthenticated HTTP listener.
     """
     from bus.__main__ import _env_bool
     import argparse, os

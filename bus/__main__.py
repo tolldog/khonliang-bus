@@ -1,13 +1,14 @@
 """Entry point: python -m bus [--port 8787] [--db data/bus.db]
 
-Binds a Unix domain socket at ``~/.khonliang/bus.sock`` (local, default) AND a
-TCP listener (remote / transition), serving the same bus. See
+Binds a Unix domain socket at ``~/.khonliang/bus.sock`` and a TCP listener
+at ``127.0.0.1:8787`` by default, serving the same bus. See
 ``docs/bus-transport-contract.md`` (fr_khonliang-bus_aa5b25cf).
 """
 
 import argparse
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import logging.handlers
 import os
@@ -23,6 +24,8 @@ from bus.server import create_app
 
 logger = logging.getLogger("bus")
 
+DEFAULT_TCP_HOST = "127.0.0.1"
+
 try:
     DEFAULT_SOCK_PATH: Path | None = Path.home() / ".khonliang" / "bus.sock"
 except (RuntimeError, OSError):  # pragma: no cover - no resolvable home
@@ -37,18 +40,32 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _resolve_tcp(args) -> tuple[str, int] | None:
-    """(host, port) to bind for TCP, or None if TCP is disabled.
+def _resolve_tcp(host: str | None, port: int) -> tuple[str, int] | None:
+    """Resolve the TCP bind; non-loopback addresses require an explicit --host.
 
-    ``KHONLIANG_BUS_LISTEN`` wins over --host/--port: ``host:port`` overrides,
-    ``off``/``none``/empty disables TCP entirely (UDS-only)."""
+    ``KHONLIANG_BUS_LISTEN`` overrides the port and may select a loopback
+    address. A non-loopback address must match --host. ``off``/``none``/empty
+    disables TCP entirely (UDS-only).
+    """
     listen = os.environ.get("KHONLIANG_BUS_LISTEN")
     if listen is not None:
         if listen.strip().lower() in {"off", "none", ""}:
             return None
-        host, _, port = listen.rpartition(":")
-        return (host or "0.0.0.0", int(port))
-    return (args.host, args.port)
+        listen_host, _, listen_port = listen.rpartition(":")
+        if listen_host:
+            if listen_host != host and listen_host.lower() != "localhost":
+                try:
+                    loopback = ipaddress.ip_address(listen_host).is_loopback
+                except ValueError:
+                    loopback = False
+                if not loopback:
+                    raise SystemExit(
+                        f"bus: KHONLIANG_BUS_LISTEN host {listen_host!r} requires "
+                        f"an explicit matching --host {listen_host}"
+                    )
+            host = listen_host
+        port = int(listen_port)
+    return (host or DEFAULT_TCP_HOST, port)
 
 
 def _clear_stale_socket(sock_path: Path) -> None:
@@ -104,11 +121,19 @@ def _validate_binds(tcp: tuple[str, int] | None, uds_path: Path | None) -> None:
 
 def _resolve_self_url(tcp: tuple[str, int] | None, uds_path: Path | None) -> str:
     """The bus's own address, handed to spawned agents (as ``--bus``) and used
-    for internal self-calls. Prefer TCP (a real URL); in UDS-only mode advertise
-    the socket so agents reach a LIVE listener instead of a dead port. (UDS-only
-    requires UDS-capable agents — bus-lib Phase 2, fr_khonliang-bus-lib_042279e2.)"""
+    for internal self-calls. Prefer TCP, using the effective listen host or
+    same-family loopback for a wildcard bind. In UDS-only mode advertise the
+    socket so agents reach a live listener. (UDS-only requires UDS-capable
+    agents — bus-lib Phase 2, fr_khonliang-bus-lib_042279e2.)"""
     if tcp is not None:
-        return f"http://localhost:{tcp[1]}"
+        host, port = tcp
+        if host == "0.0.0.0":
+            host = DEFAULT_TCP_HOST
+        elif ":" in host:
+            if ipaddress.IPv6Address(host).is_unspecified:
+                host = "::1"
+            host = f"[{host}]"
+        return f"http://{host}:{port}"
     if uds_path is not None:
         return f"unix://{uds_path}"
     return "http://localhost:8787"
@@ -235,7 +260,10 @@ def _setup_file_logging(raw_log_dir: str | None) -> str:
 def main():
     parser = argparse.ArgumentParser(description="khonliang-bus agent platform")
     parser.add_argument("--port", type=int, default=8787)
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument(
+        "--host",
+        help=f"TCP bind address (default: {DEFAULT_TCP_HOST}; required for non-loopback).",
+    )
     parser.add_argument("--db", default="data/bus.db")
     parser.add_argument(
         "--uds",
@@ -258,7 +286,7 @@ def main():
         help="Disable the UDS listener (TCP only).",
     )
     # fr_khonliang-bus_aa096048: opt-in disclosure for the provenance HTTP route.
-    # Default safe (redacted) because the bus binds 0.0.0.0 with no auth.
+    # Redact by default because the HTTP listener has no authentication.
     # Local-trusted hosts opt in via either flag or env var; the env-var path
     # is operationally cleaner for systemd-managed deployments (drop a line
     # in /etc/khonliang/*.env instead of editing ExecStart).
@@ -276,6 +304,7 @@ def main():
         ),
     )
     args = parser.parse_args()
+    tcp = _resolve_tcp(args.host, args.port)
 
     logging.basicConfig(
         level=logging.INFO,
@@ -290,7 +319,6 @@ def main():
     # skips the handler; stderr/systemd logging is unaffected either way.
     log_dir = _setup_file_logging(args.log_dir)
 
-    tcp = _resolve_tcp(args)
     # Absolutize a custom --uds: bus_url (unix://<path>) is forwarded to spawned
     # agents launched under their OWN cwd, so a relative path would resolve to a
     # different socket than the bus bound.

@@ -12,6 +12,7 @@ strongest first — a registered PID with no live process (os.kill(pid, 0)) →
 from __future__ import annotations
 
 import os
+import sys
 from datetime import datetime, timezone
 
 import bus.server as server_mod
@@ -144,8 +145,8 @@ def _install(db: BusDB, agent_id: str = "a1") -> None:
     db.install_agent(
         agent_id=agent_id,
         agent_type="test",
-        command="/bin/true",
-        args=[],
+        command=sys.executable,
+        args=["-c", "pass"],
         cwd="/tmp",
         config="/tmp/cfg.yaml",
     )

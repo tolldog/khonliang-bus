@@ -7,6 +7,8 @@ Phase 2 (bus-lib BaseAgent inject/save + live learning_update push) is separate.
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -117,7 +119,7 @@ def test_resolve_agent_type_prefers_install(tmp_path):
     to declared/id-derived."""
     bus = BusServer(_db(tmp_path), config={})
     bus.db.install_agent(agent_id="primary", agent_type="researcher",
-                         command="/bin/true", args=[], cwd="/tmp", config="/c.yaml")
+                         command=sys.executable, args=["-c", "pass"], cwd="/tmp", config="/c.yaml")
     assert bus._resolve_agent_type("primary", declared="spoofed") == "researcher"  # install wins over payload
     assert bus._resolve_agent_type("adhoc-1", declared="adhoc") == "adhoc"          # not installed → declared
     assert bus._resolve_agent_type("researcher-2") == "researcher"                  # id-derived fallback
@@ -128,7 +130,7 @@ def test_http_register_custom_id_scopes_by_installed_type(client):
     agent_type are returned even though the id differs."""
     client.post("/v1/install", json={
         "id": "primary", "agent_type": "researcher",
-        "command": "/bin/true", "args": [], "cwd": "/tmp", "config": "/c.yaml",
+        "command": sys.executable, "args": ["-c", "pass"], "cwd": "/tmp", "config": "/c.yaml",
     })
     client.post("/v1/learnings", json={"agent_type": "researcher", "role": "r", "model": "m", "learning": "x"})
     r = client.post("/v1/register", json={"id": "primary", "callback": "c", "pid": 1, "models": {"r": "m"}})

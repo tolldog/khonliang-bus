@@ -20,10 +20,14 @@ coordinate.
 1. On startup the bus binds a UDS listener at `~/.khonliang/bus.sock` (creating
    `~/.khonliang/` if absent), serving **both** HTTP (`/v1/…`) and WebSocket
    (`/v1/agent`, `/v1/subscribe`) on that one socket.
-2. The bus **also** binds TCP (default `0.0.0.0:8787`, override via
-   `KHONLIANG_BUS_LISTEN=host:port`) so remote callers and not-yet-migrated
-   agents keep working during the transition. UDS + TCP serve the same bus (one
-   process, one app, shared state). **Disabling TCP (`KHONLIANG_BUS_LISTEN=off`,
+2. The bus **also** binds TCP (default `127.0.0.1:8787`) for clients that
+   do not use UDS. Remote callers require an explicit `--host` on the bus
+   and private ingress. `KHONLIANG_BUS_LISTEN` overrides the port (`:port`
+   keeps the CLI/default host); a non-loopback `host:port` requires a matching
+   `--host`. UDS + TCP serve the same bus (one process, one app, shared
+   state). The bus uses the effective TCP host and port for internal requests
+   and spawned agents, substituting `127.0.0.1` for `0.0.0.0` and `[::1]`
+   for `::`. **Disabling TCP (`KHONLIANG_BUS_LISTEN=off`,
    UDS-only) is refused until Phase 2** — the bus's own internal callers
    (`_start_process` forwards `bus_url` as `--bus`; the orchestrator builds
    `f"{bus_url}/v1/request"`) still assume an HTTP base URL, so a `unix://`

@@ -2375,7 +2375,7 @@ class BusServer:
 
         **Disclosure profile.** This surface exposes process-level metadata
         (cwd, executable path, config path, commit_sha, branch, dirty flag,
-        pid). The bus binds 0.0.0.0 with no authentication, so the HTTP
+        pid). The HTTP listener has no authentication, so this
         route is **redacted by default** — operators must explicitly opt
         INTO full disclosure via the ``provenance_disclose_full: true``
         bus config flag (typical for local-trusted hosts, per the
@@ -3667,9 +3667,9 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
         # fr_khonliang-bus_aa096048: canonical-vs-ad-hoc registration state
         # joined against installed_agents.
         #
-        # **HTTP route is redacted by default.** The bus binds 0.0.0.0 with
-        # no authentication, so any network peer that can reach this port
-        # can read whatever the route returns. Redact-by-default means a
+        # **HTTP route is redacted by default.** The listener lacks
+        # authentication, so any peer that can reach it can read whatever
+        # the route returns. Redact-by-default means a
         # forgotten exposure (or a future Tailscale Funnel rule that adds
         # 8788 alongside webhooks) doesn't silently leak host/source
         # metadata — operators must explicitly opt INTO disclosure.
@@ -3772,8 +3772,8 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
     #
     # These routes call the GitHub API with an admin:repo_hook token to
     # CREATE/PATCH/DELETE repo webhooks pointing back at this bus. The token
-    # is a real write credential, and the bus binds 0.0.0.0 with no auth, so
-    # the whole token-backed surface is gated behind an explicit opt-in
+    # is a real write credential, and the HTTP listener has no authentication,
+    # so the whole token-backed surface is gated behind an explicit opt-in
     # (``github_webhook_admin`` config or ``KHONLIANG_BUS_WEBHOOK_ADMIN`` env)
     # — same posture as the provenance disclose flag. ``check_funnel`` is the
     # one exception: it needs no token (it only probes the bus's own public

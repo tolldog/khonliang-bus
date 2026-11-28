@@ -8,6 +8,7 @@ backoff or max-failures threshold — those are explicit follow-ups.
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import pytest
 
@@ -46,12 +47,12 @@ def _bus(db: BusDB) -> BusServer:
     return BusServer(db, config={"bus_url": "http://localhost:9999"})
 
 
-def _install(db: BusDB, agent_id: str, command: str = "/bin/true") -> None:
+def _install(db: BusDB, agent_id: str, command: str = sys.executable) -> None:
     db.install_agent(
         agent_id=agent_id,
         agent_type="test",
         command=command,
-        args=[],
+        args=["-c", "pass"] if command == sys.executable else [],
         cwd="/tmp",
         config="/tmp/cfg.yaml",
     )
