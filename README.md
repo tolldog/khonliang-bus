@@ -15,8 +15,7 @@ routed through the bus instead of loading every project MCP directly.
 - **Pub/sub and long-poll waits** for cross-agent events.
 - **Collaborative flows** built from registered agent skills.
 - **Sessions** for long-running agent work.
-- **Artifacts** for large outputs, logs, diffs, test output, and distilled
-  context.
+- **Store-backed artifact references** for large outputs and async results.
 - **Response envelopes** that keep MCP responses bounded by default.
 - **GitHub webhook ingestion** for repository events.
 
@@ -91,11 +90,12 @@ khonliang-bus FastAPI service
   |
   +-- service registry and lifecycle
   +-- pub/sub and wait_for_event
-  +-- sessions and artifacts
+  +-- sessions and async request status
   +-- flow orchestration
   |
   +-- developer agent skills
   +-- researcher agent skills
+  +-- Store agent skills (artifact persistence and retrieval)
   +-- domain agents
 ```
 
@@ -134,100 +134,46 @@ Useful artifact tools:
 - `store-primary.artifact_grep`
 - `store-primary.artifact_excerpt`
 - `store-primary.artifact_get`
-- `bus_artifact_distill`
-- `bus_artifact_distill_many`
+- `store-primary.artifact_distill`
+- `store-primary.artifact_distill_many`
 
-The seven read tools live on the `khonliang-store` agent
-(see [tolldog/khonliang-store](https://github.com/tolldog/khonliang-store)).
-The bus's `/v1/artifacts/*` HTTP routes still serve the same data
-as a fallback for the store agent's composite backend, but the
-`bus_artifact_*` MCP tools that fronted them were retired in
-khonliang-store Phase 4c — operators reach the canonical surface
-through `store-primary.*`. `bus_artifact_distill[_many]` remain compatibility
-aliases and forward to Store when the Store backend is enabled.
+All artifact persistence and retrieval live on the
+[`khonliang-store`](https://github.com/tolldog/khonliang-store) agent. Bus
+routes these skills and does not store artifact bodies. Install a current
+`khonliang-bus-lib` with `khonliang_bus.store_client` for Bus and its MCP adapter.
 
 Use artifacts instead of inlining raw pytest output, full command stdout/stderr,
 large diffs, large FR lists, or full file contents.
 
-### Artifact backend
+### Overflow and async delivery
 
-`artifacts.backend: bus` (default) keeps the legacy Bus artifact database.
-After importing historical artifacts with their original IDs, switch to
-`artifacts.backend: store` in the `create_app` config mapping (see
-[`config.example.yaml`](config.example.yaml)). For the CLI use
-`--artifact-backend store` or `KHONLIANG_BUS_ARTIFACT_BACKEND=store`. Enable
-this only with a reachable `store-primary` running the artifact authority
-skills, the matching MCP adapter release, and `khonliang-bus-lib` with
-`khonliang_bus.store_client` (bus-lib PR #26).
-
-Store mode writes MCP overflow and async results only to Store; legacy
-artifact HTTP reads, writes, and distillation also forward to Store. The
-legacy write fence still prevents local writes and does not block Store.
-There is no legacy database fallback. On a Store outage, MCP overflow
+MCP overflow writes directly to `store-primary`. On a Store outage, it
 returns a truncated inline preview marked `store_unavailable` or, for
 very small budgets, a compact typed error with no artifact ID.
 
-Store-backed async requests reserve an artifact before returning `accepted`.
+Async requests reserve a Store artifact before returning `accepted`.
 Poll `GET /v1/request/{artifact_id}` for IDs and delivery status only:
 `accepted` is pending, `ok` or `failed` means the result (including agent
 errors) was committed, and `result_delivery_failed` includes a typed
 `error_code` such as `store_unavailable`. A failed reservation is returned
 directly by `POST /v1/request` and the target skill is not dispatched.
 
-### Operator-only Store migration
+### Upgrading an existing Bus database
 
-Start this Bus release against the source database once before exporting; that
-initializes the artifact mutation journal. Run the exporter locally with
-filesystem access to the database and its WAL files. The export is read-only
-and contains the **full artifact bodies**, not the bounded HTTP views. Keep
-both the database and exports private.
+Before deploying this release, complete the Store cutover on the prior
+Store-forwarding release. Verify that historical IDs resolve in Store,
+that producers and readers no longer call the legacy routes, and that
+overflow and async results work through Store. Finish the rollback
+observation period and take a pre-cleanup backup of `bus.db`.
 
-```bash
-python -m bus.artifact_export --db data/bus.db --out /private/migration/baseline
-python -m bus.artifact_export --db data/bus.db --out /private/migration/delta \
-  --since-watermark '<baseline manifest watermark>'
-```
-
-Run the delta command only after fencing writes. Stop artifact producers and
-drain outstanding async requests, then restart Bus with `--artifact-write-fence`
-(app config `artifacts: {write_fence: true}`). Alternatively, on a trusted
-listener set `KHONLIANG_BUS_ARTIFACT_ADMIN_TOKEN` at startup and send
-`POST /v1/admin/artifacts/write-fence` with `Authorization: Bearer <token>`.
-That route is disabled without a token and refuses with HTTP 409 if async
-requests are still pending. It waits for active artifact inserts to finish
-before acknowledging. The HTTP fence lasts until restart; keep the startup
-flag configured to stay fenced across restarts. Use only one Bus process
-against the source DB and don't modify it directly. New artifact writes
-(including distillation misses and new async requests) return HTTP 503 with
-`error.code: artifact_writes_fenced`; reads and existing cache hits still work.
-
-Each invocation uses one SQLite read snapshot, writes batches of up to 100
-JSONL rows, and only publishes its output directory when all selected rows
-verify. The destination must be new or empty, with an existing parent. Each
-row contains Store import fields, including Base64 of the original payload,
-size and SHA-256; legacy trace and content type are preserved. Additional
-SQLite columns, if any, go into `extra` (`{"$sqlite_blob_b64":"..."}` encodes a
-SQLite BLOB there). `manifest.json` lists batch row counts, byte totals for the
-decoded bodies, and SHA-256 of each JSONL file as written.
-
-`--limit N` caps the invocation; if `has_more` is true, resume into a new
-directory with `--after-id` set to the manifest's `high_water_id` (last emitted
-ID), keeping `--since-watermark` unchanged for a resumed delta. Store import
-should verify the batch digest and treat only identical rows as safe replays.
-Each invocation opens a new snapshot. If resuming a live baseline, keep the
-**first** baseline's `watermark` for the final delta: rows inserted behind
-the ID cursor will then be included, and any overlap is a safe replay if
-identical.
-
-The watermark is separate from the ID cursor. It tracks SQLite `rowid`
-plus the mutation-journal position and snapshot row count. Bus never
-updates or deletes artifact rows in production; even an expired
-distillation produces a new row and cache hits don't refresh TTL.
-`rowid` catches new inserts regardless of ID order, timestamp ties or clock
-skew. Post-baseline updates, replacements and deletions are logged
-transactionally and cause the delta to fail rather than skip changed rows.
-Use the same database throughout; do not run `VACUUM`, rebuild the table,
-clear the journal, or swap in a restored database between snapshots.
+If legacy artifact tables remain, Bus refuses to start unless
+`artifacts.legacy_table_dropped_ok: true` is set in the `create_app` config
+mapping (see [`config.example.yaml`](config.example.yaml)). For the CLI
+use `--legacy-table-dropped-ok`. This explicitly authorizes dropping the
+tables, their indexes, and their audit triggers; it does not import data.
+Fresh or already migrated databases do not need the flag. Roll back
+through the previous Store-forwarding release against Store, not by
+reactivating the backed-up artifact tables.
 
 ## MCP Response Budgets
 
@@ -307,7 +253,7 @@ Implemented:
 - Request/reply routing
 - Pub/sub and long-poll waits
 - Session management
-- Artifact storage and distilled retrieval
+- Store-backed overflow and async results
 - Flow orchestration
 - MCP adapter with dynamic skill tools
 - Response-envelope budgeting
@@ -315,7 +261,6 @@ Implemented:
 
 Planned:
 
-- Richer artifact indexing
 - More automatic skill routing
 - Researcher-librarian taxonomy/index maintenance
 - Additional external protocol adapters where useful

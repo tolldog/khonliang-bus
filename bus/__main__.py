@@ -238,15 +238,9 @@ def main():
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--db", default="data/bus.db")
     parser.add_argument(
-        "--artifact-write-fence",
+        "--legacy-table-dropped-ok",
         action="store_true",
-        help="Disable writes to the legacy artifact store while preserving reads.",
-    )
-    parser.add_argument(
-        "--artifact-backend",
-        choices=("bus", "store"),
-        default=os.environ.get("KHONLIANG_BUS_ARTIFACT_BACKEND", "bus"),
-        help="Route artifact operations to the Bus database (default) or Store.",
+        help="Allow dropping legacy Bus artifact tables after verifying the Store cutover and backing up the database.",
     )
     parser.add_argument(
         "--uds",
@@ -331,8 +325,7 @@ def main():
             "bus_url": bus_url,
             "provenance_disclose_full": args.provenance_disclose_full,
             "artifacts": {
-                "backend": args.artifact_backend,
-                "write_fence": args.artifact_write_fence,
+                "legacy_table_dropped_ok": args.legacy_table_dropped_ok,
             },
             # L0 fleet logging (empty string disables → agents spawn to DEVNULL).
             "agent_log_dir": log_dir or None,

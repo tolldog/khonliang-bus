@@ -3,72 +3,96 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sys
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from khonliang_bus import store_client
 
+from bus import __main__ as bus_cli
 from bus.mcp_adapter import BusMCPAdapter
 from bus.response_envelope import ResponseBudget
 from bus.server import BusServer, create_app
-
-store_client = pytest.importorskip("khonliang_bus.store_client")
 
 
 @pytest.fixture
 def store(monkeypatch):
     fake = AsyncMock(spec=store_client.StoreClient)
-    monkeypatch.setattr(store_client, "StoreClient", lambda _requester: fake)
+    monkeypatch.setattr("bus.server.StoreClient", lambda _requester: fake)
+    monkeypatch.setattr("bus.mcp_adapter.StoreClient", lambda _requester: fake)
     return fake
 
 
-def test_store_artifact_routes_forward_old_ids_and_typed_errors(db, store):
-    source = {"id": "art_imported", "kind": "tool_result", "size_bytes": 4}
-    distilled = {"id": "art_existing_cache", "ttl": "2027-01-01T00:00:00Z"}
-    store.artifact_metadata.return_value = source
-    store.artifact_get.return_value = {"artifact": source, "text": "body", "truncated": False}
-    store.artifact_list.return_value = {"artifacts": [source]}
-    store.artifact_create.return_value = {"id": "art_store_assigned"}
-    store.artifact_distill.return_value = {
-        "source_artifact": source["id"], "distilled_artifact": distilled, "digest": "cached",
-    }
-    store.artifact_distill_many.return_value = {
-        "source_artifacts": [source["id"]], "distilled_artifact": distilled, "digest": "cached",
-    }
-    with TestClient(create_app(db.db_path, {"artifacts": {"backend": "store", "write_fence": True}})) as client:
-        assert client.get("/v1/artifacts/art_imported").json() == source
-        assert client.get("/v1/artifacts/art_imported/content?offset=1").json()["text"] == "body"
-        store.artifact_get.assert_awaited_once_with("art_imported", offset=1, max_chars=4000)
-        assert client.get("/v1/artifacts?kind=tool_result").json() == [source]
-        args = {"title": "sample", "kind": "tool_result", "content": "body"}
-        assert client.post("/v1/artifacts", json=args).json() == {"id": "art_store_assigned"}
-        assert "id" not in store.artifact_create.await_args.kwargs
-        assert client.post("/v1/artifacts", json={**args, "id": "art_caller"}).status_code == 422
-        assert store.artifact_create.await_count == 1
-
-        response = client.post("/v1/artifacts/art_imported/distill", json={"cache_ttl_seconds": 20})
-        assert response.json()["distilled_artifact"] == distilled
-        store.artifact_distill.assert_awaited_once_with(
-            "art_imported", mode="brief", purpose="", max_chars=4000, cache=True, cache_ttl_seconds=20,
-        )
-        args = {"ids": ["art_imported"], "purpose": "triage", "max_chars": 750}
-        response = client.post("/v1/artifacts/distill_many", json=args)
-        assert response.json()["distilled_artifact"] == distilled
-        store.artifact_distill_many.assert_awaited_once_with(**args)
-
-        store.artifact_distill.side_effect = store_client.StoreNotFound("gone")
-        response = client.post("/v1/artifacts/art_old/distill", json={})
-        assert response.status_code == 404
-        assert response.json() == {"error": {"code": "store_not_found", "message": "gone"}}
-        store.artifact_distill_many.side_effect = store_client.StoreUnavailable("offline")
-        response = client.post("/v1/artifacts/distill_many", json=args)
-        assert response.status_code == 503
-        assert response.json()["error"]["code"] == "store_unavailable"
-
+@pytest.fixture
+def legacy_artifact_db(db):
     with db.conn() as conn:
-        assert conn.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 0
-    store.artifact_hold.assert_not_awaited()  # No durable references in these producer kinds.
+        conn.executescript("""
+            CREATE TABLE artifacts (id TEXT PRIMARY KEY, content TEXT);
+            CREATE TABLE artifact_export_mutations (artifact_id TEXT, action TEXT);
+            CREATE INDEX idx_artifacts_kind ON artifacts(content);
+            CREATE TRIGGER artifacts_export_log_update AFTER UPDATE ON artifacts BEGIN
+                INSERT INTO artifact_export_mutations VALUES (OLD.id, 'update');
+            END;
+            INSERT INTO artifacts VALUES ('art_legacy', 'body');
+            UPDATE artifacts SET content = 'original body' WHERE id = 'art_legacy';
+        """)
+    db.create_async_request("art_keep", "trace-keep")
+    return db
+
+
+@pytest.mark.parametrize("config", [None, {"artifacts": {"legacy_table_dropped_ok": "true"}}])
+def test_legacy_artifacts_require_explicit_approval(legacy_artifact_db, config):
+    db = legacy_artifact_db
+    with pytest.raises(RuntimeError, match=r"Complete and verify the Store cutover first.*legacy_table_dropped_ok: true"):
+        create_app(db.db_path, config)
+    with db.conn() as conn:
+        assert conn.execute("SELECT content FROM artifacts").fetchone()[0] == "original body"
+        assert conn.execute("SELECT action FROM artifact_export_mutations").fetchone()[0] == "update"
+
+
+def test_approved_migration_drops_only_legacy_artifact_schema(legacy_artifact_db):
+    db = legacy_artifact_db
+    config = {"artifacts": {"legacy_table_dropped_ok": True}}
+    with TestClient(create_app(db.db_path, config)) as client:
+        assert client.get("/v1/request/art_keep").json()["trace_id"] == "trace-keep"
+    with db.conn() as conn:
+        names = {row["name"] for row in conn.execute("SELECT name FROM sqlite_schema")}
+    assert names.isdisjoint({
+        "artifacts", "artifact_export_mutations", "idx_artifacts_kind", "artifacts_export_log_update",
+    })
+    # The approval can be removed once the legacy schema is gone.
+    with TestClient(create_app(db.db_path)) as client:
+        assert client.get("/v1/request/art_keep").status_code == 200
+
+
+def test_cli_can_approve_legacy_artifact_removal(legacy_artifact_db, monkeypatch):
+    async def check_app(app, tcp, uds_path):
+        with legacy_artifact_db.conn() as conn:
+            assert conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'artifacts'").fetchone() is None
+
+    monkeypatch.setattr(bus_cli, "_serve", check_app)
+    monkeypatch.setattr(sys, "argv", [
+        "bus", "--db", legacy_artifact_db.db_path, "--no-uds", "--log-dir", "", "--legacy-table-dropped-ok",
+    ])
+    bus_cli.main()
+
+
+def test_legacy_artifact_http_routes_removed(db):
+    with TestClient(create_app(db.db_path)) as client:
+        paths = client.get("/openapi.json").json()["paths"]
+    assert not any(path.startswith(("/v1/artifacts", "/v1/admin/artifacts")) for path in paths)
+
+
+def test_async_request_rejects_nonpositive_timeout(db, store):
+    with TestClient(create_app(db.db_path)) as client:
+        result = client.post("/v1/request", json={
+            "operation": "work", "async_mode": True, "timeout": 0,
+        })
+        assert result.status_code == 422
+        assert result.json()["error"]["code"] == "store_invalid"
+    store.artifact_reserve.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -105,7 +129,7 @@ async def test_store_async_result_requires_confirmed_commit(monkeypatch, db, sto
 
     monkeypatch.setattr(BusServer, "_dispatch_resolved_request", dispatch)
     store.artifact_commit.side_effect = commit
-    app = create_app(db.db_path, {"artifacts": {"backend": "store", "write_fence": True}})
+    app = create_app(db.db_path)
     async with app.router.lifespan_context(app), httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test",
     ) as client:
@@ -143,14 +167,14 @@ async def test_store_async_result_requires_confirmed_commit(monkeypatch, db, sto
     else:
         store.artifact_metadata.assert_not_awaited()
     with db.conn() as conn:
-        assert conn.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 0
+        assert conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'artifacts'").fetchone() is None
 
 
 def test_store_async_result_rejects_admission_without_reservation(monkeypatch, db, store):
     store.artifact_reserve.side_effect = store_client.StoreUnavailable("offline")
     dispatch = AsyncMock()
     monkeypatch.setattr(BusServer, "_dispatch_resolved_request", dispatch)
-    with TestClient(create_app(db.db_path, {"artifacts": {"backend": "store"}})) as client:
+    with TestClient(create_app(db.db_path)) as client:
         registered = client.post("/v1/register", json={"id": "test-agent", "callback": "http://agent", "pid": 0})
         assert registered.status_code == 200
         response = client.post("/v1/request", json={
@@ -165,7 +189,7 @@ def test_store_async_result_rejects_admission_without_reservation(monkeypatch, d
 
 def test_interrupted_store_request_status_survives_restart(db, store):
     db.create_async_request("art_interrupted", "trace-interrupted")
-    with TestClient(create_app(db.db_path, {"artifacts": {"backend": "store"}})) as client:
+    with TestClient(create_app(db.db_path)) as client:
         response = client.get("/v1/request/art_interrupted")
         assert response.json()["status"] == "result_delivery_failed"
         assert response.json()["error_code"] == "request_interrupted"
@@ -174,7 +198,7 @@ def test_interrupted_store_request_status_survives_restart(db, store):
 
 @pytest.mark.asyncio
 async def test_store_requester_does_not_retry_or_trace_artifact_body(monkeypatch, db):
-    app = create_app(db.db_path, {"artifacts": {"backend": "store"}})
+    app = create_app(db.db_path)
     post = AsyncMock(side_effect=httpx.ReadTimeout("response lost"))
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     async with app.router.lifespan_context(app), httpx.AsyncClient(
@@ -188,7 +212,7 @@ async def test_store_requester_does_not_retry_or_trace_artifact_body(monkeypatch
             "agent_id": "store-primary", "operation": "artifact_create",
             "args": {"content": "do not duplicate this artifact body", "idempotency_key": "key"},
         })
-        assert response.json()["artifacts_backend"] == "store"
+        assert response.json()["error"] == "timeout after 1 attempts"
         trace = await client.get(f"/v1/trace/{response.json()['trace_id']}")
         assert trace.json()[0]["args"] is None
     post.assert_awaited_once()
@@ -209,7 +233,7 @@ async def test_mcp_store_overflow_creates_canonical_ref(monkeypatch):
     monkeypatch.setattr(adapter, "_async_post", create)
     wire = await adapter._format_tool_result(
         producer="agent", operation="skill", result=result,
-        budget=ResponseBudget(max_chars=255), store_backend=True,
+        budget=ResponseBudget(max_chars=255),
     )
     await adapter.aclose()
     assert len(wire.encode("utf-8")) <= 255
@@ -237,7 +261,7 @@ async def test_mcp_store_unavailable_has_bounded_explicit_preview(store, max_cha
     store.artifact_create.side_effect = store_client.StoreUnavailable("offline")
     wire = await adapter._format_tool_result(
         producer="agent", operation="skill", result=result,
-        budget=ResponseBudget(max_chars=max_chars), store_backend=True,
+        budget=ResponseBudget(max_chars=max_chars),
     )
     await adapter.aclose()
     payload = json.loads(wire)
@@ -262,7 +286,7 @@ async def test_mcp_store_overflow_reports_non_outage_error(store):
     store.artifact_create.side_effect = store_client.StoreCapacity("full")
     payload = json.loads(await adapter._format_tool_result(
         producer="agent", operation="skill", result={"content": "a" * 300},
-        budget=ResponseBudget(max_chars=140), store_backend=True,
+        budget=ResponseBudget(max_chars=140),
     ))
     await adapter.aclose()
     assert payload == {"error": "store_capacity", "truncated": True}

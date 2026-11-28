@@ -43,6 +43,8 @@ from typing import Any
 import httpx
 from mcp.server.fastmcp import Context, FastMCP
 
+from khonliang_bus.store_client import StoreClient, StoreError
+
 from bus.response_envelope import (
     BUDGET_ERROR,
     MIN_ARTIFACT_BYTES,
@@ -1222,76 +1224,6 @@ class BusMCPAdapter:
                 body = {"error": r.text[:500]}
             return json.dumps(body, indent=2)
 
-        # Read-side ``bus_artifact_*`` MCP tools were retired with
-        # khonliang-store Phase 4c (`fr_khonliang-bus_9151395d`).
-        # The store agent now owns the canonical artifact read
-        # surface — operators reach the same data through
-        # ``store-primary.artifact_list / .artifact_metadata /
-        # .artifact_get / .artifact_head / .artifact_tail /
-        # .artifact_grep / .artifact_excerpt`` (registered
-        # dynamically by ``_register_skill_tools`` from the
-        # ``store-primary`` agent's skill list). The bus's
-        # ``/v1/artifacts/*`` HTTP routes stay reachable so
-        # ``khonliang-store``'s composite read fallback
-        # (``BusBackedArtifactStore``) keeps working until
-        # operators have finished the migration via
-        # ``store-primary.artifact_migrate_from_bus``.
-        #
-        # ``bus_artifact_distill`` and ``bus_artifact_distill_many``
-        # below are NOT part of this deprecation — they create new
-        # artifacts, which store doesn't have an equivalent skill
-        # for yet (Phase 5 territory).
-
-        @mcp.tool()
-        async def bus_artifact_distill(
-            id: str,
-            mode: str = "brief",
-            purpose: str = "",
-            max_chars: int = 4000,
-            cache: bool = True,
-            cache_ttl_seconds: int | None = None,
-        ) -> str:
-            """Create and return a bounded distillation artifact.
-
-            Distillation is deterministic for a given
-            ``(source, mode, purpose, max_chars)``; when ``cache`` is True
-            (default) a matching non-expired prior result is returned in
-            place of a fresh artifact.
-
-            ``cache_ttl_seconds`` applies at creation time only: on a cache
-            miss the freshly stored artifact's ``ttl`` is set to that many
-            seconds from now. On a cache hit the existing entry's TTL is
-            returned as-is — the caller's ``cache_ttl_seconds`` is *not*
-            retroactively narrowed onto an existing forever-cached entry.
-            Callers needing a guaranteed-fresh artifact or a tight TTL on
-            the stored row must pass ``cache=False``.
-            """
-            result = await adapter._async_post(
-                f"/v1/artifacts/{id}/distill",
-                {
-                    "mode": mode,
-                    "purpose": purpose,
-                    "max_chars": max_chars,
-                    "cache": cache,
-                    "cache_ttl_seconds": cache_ttl_seconds,
-                },
-            )
-            return json.dumps(result, indent=2)
-
-        @mcp.tool()
-        async def bus_artifact_distill_many(
-            ids: str,
-            purpose: str = "",
-            max_chars: int = 8000,
-        ) -> str:
-            """Distill several artifacts. Pass ids as comma-separated artifact IDs."""
-            artifact_ids = [i.strip() for i in ids.split(",") if i.strip()]
-            result = await adapter._async_post(
-                "/v1/artifacts/distill_many",
-                {"ids": artifact_ids, "purpose": purpose, "max_chars": max_chars},
-            )
-            return json.dumps(result, indent=2)
-
     def _register_skill_tools(self) -> None:
         """Generate an @mcp.tool for each registered agent skill."""
         services = self._get("/v1/services")
@@ -1621,7 +1553,6 @@ class BusMCPAdapter:
                 operation=skill_name,
                 result=result["result"],
                 budget=budget,
-                store_backend=result.get("artifacts_backend") == "store",
             )
 
         return True
@@ -1691,7 +1622,6 @@ class BusMCPAdapter:
                 operation=flow_name,
                 result=result["result"],
                 budget=budget,
-                store_backend=result.get("artifacts_backend") == "store",
             )
 
     # -- Control-plane helpers --
@@ -1827,8 +1757,6 @@ class BusMCPAdapter:
             if http_timeout is not None:
                 kwargs["timeout"] = httpx.Timeout(http_timeout)
             r = await self._async_http.post(f"{self.bus_url}{path}", **kwargs)
-            if path == "/v1/artifacts":
-                r.raise_for_status()
             return r.json()
         except httpx.TimeoutException as e:
             effective = http_timeout if http_timeout is not None else self.default_timeout_s
@@ -1866,7 +1794,6 @@ class BusMCPAdapter:
         operation: str,
         result: Any,
         budget: ResponseBudget,
-        store_backend: bool = False,
     ) -> str:
         """Return a bounded envelope for dynamic skill and flow outputs."""
         try:
@@ -1887,19 +1814,13 @@ class BusMCPAdapter:
             "content_type": content_type,
             "metadata": {"operation": operation, "mcp_tool": f"{producer}.{operation}"},
         }
-        if store_backend:
-            from khonliang_bus.store_client import StoreClient, StoreError
-
-            try:
-                artifact = await StoreClient(self).artifact_create(**fields)
-            except StoreError as exc:
-                return dumps_storage_failure(f"store_{exc.code}", result, budget=budget)
-        else:
-            artifact = await self._async_post("/v1/artifacts", fields)
-        if isinstance(artifact, dict) and "error" not in artifact and "detail" not in artifact:
-            ref = dumps_artifact_ref(artifact.get("id"), budget=budget)
-            if ref is not None:
-                return ref
+        try:
+            artifact = await StoreClient(self).artifact_create(**fields)
+        except StoreError as exc:
+            return dumps_storage_failure(f"store_{exc.code}", result, budget=budget)
+        ref = dumps_artifact_ref(artifact["id"], budget=budget)
+        if ref is not None:
+            return ref
         logger.warning("Unconfirmed artifact write for %s.%s", producer, operation)
         return dumps_storage_failure("artifact_storage_failed", result, budget=budget)
 

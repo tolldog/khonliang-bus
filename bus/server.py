@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import hmac
 import json
 import logging
 import math
@@ -23,18 +22,18 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from bus.artifacts import ArtifactStore, ArtifactWritesFenced, view_response
+from khonliang_bus.store_client import StoreClient, StoreError, StoreInvalid, StoreUnavailable
+
 from bus.db import BusDB
 from bus.flows import FlowEngine
 from bus.orchestrator import Orchestrator
@@ -42,9 +41,6 @@ from bus.scheduler import SchedulerIntegration
 from bus.versions import validate_collaboration_requirements
 from bus.webhooks import build_topic, summarize, verify_signature
 from bus import webhook_install
-
-if TYPE_CHECKING:
-    from khonliang_bus.store_client import StoreClient, StoreError
 
 logger = logging.getLogger(__name__)
 
@@ -255,34 +251,6 @@ class FeedbackReport(BaseModel):
     fingerprint: str = ""
 
 
-class ArtifactCreateRequest(BaseModel):
-    kind: str
-    title: str
-    content: str
-    producer: str = ""
-    session_id: str = ""
-    trace_id: str = ""
-    content_type: str = "text/plain"
-    metadata: dict[str, Any] = {}
-    source_artifacts: list[str] = []
-    id: str = ""
-    ttl: str | None = None
-
-
-class ArtifactDistillRequest(BaseModel):
-    mode: str = "brief"
-    purpose: str = ""
-    max_chars: int = 4000
-    cache: bool = True
-    cache_ttl_seconds: int | None = None
-
-
-class ArtifactDistillManyRequest(BaseModel):
-    ids: list[str]
-    purpose: str = ""
-    max_chars: int = 8000
-
-
 _STORE_HTTP_STATUS = {
     "unavailable": 503,
     "not_found": 404,
@@ -488,16 +456,7 @@ class BusServer:
         except (TypeError, ValueError):
             self._agent_log_max_bytes = 50_000_000
         self.flow_engine = FlowEngine(db, self._http)
-        artifact_config = self.config.get("artifacts") or {}
-        self.artifacts = ArtifactStore(db, write_fence=artifact_config.get("write_fence", False))
-        backend = artifact_config.get("backend", "bus")
-        if backend not in ("bus", "store"):
-            raise ValueError("artifacts.backend must be 'bus' or 'store'")
-        self.store: StoreClient | None = None
-        if backend == "store":
-            from khonliang_bus.store_client import StoreClient
-
-            self.store = StoreClient(self)
+        self.store = StoreClient(self)
         self.orchestrator = Orchestrator(
             db, self._http,
             ollama_url=self.config.get("ollama_url", "http://localhost:11434"),
@@ -1637,16 +1596,9 @@ class BusServer:
     async def handle_request(self, req: RequestMessage) -> dict:
         trace_id = req.trace_id or f"t-{uuid.uuid4().hex[:8]}"
 
-        if req.async_mode and self.store is None:
-            self.artifacts.require_writes_unfenced()
-
         if req.response_mode not in VALID_RESPONSE_MODES:
             return {"error": f"invalid response_mode: {req.response_mode!r}. Must be one of {VALID_RESPONSE_MODES}", "trace_id": trace_id}
-        if req.async_mode and self.store is not None and (
-            not math.isfinite(req.timeout) or req.timeout <= 0
-        ):
-            from khonliang_bus.store_client import StoreInvalid
-
+        if req.async_mode and (not math.isfinite(req.timeout) or req.timeout <= 0):
             raise StoreInvalid("async request timeout must be positive and finite")
 
         # Resolve agent: by ID or by type
@@ -1712,42 +1664,32 @@ class BusServer:
         # no-healthy; type-based routing still excludes it via reconcile_liveness.
         agent_id = reg["id"]
 
-        # Lazy launch can yield to the admin fence after the initial check.
-        if req.async_mode and self.store is None:
-            self.artifacts.require_writes_unfenced()
-
         # Never make Store operations replayable from Bus traces: the args
         # can contain full artifact bodies or operator import credentials.
         self.db.record_trace_step(
             trace_id, step=1, agent_id=agent_id, operation=req.operation,
-            args=None if self.store is not None and agent_id == "store-primary" else req.args,
+            args=None if agent_id == "store-primary" else req.args,
         )
         t0 = time.monotonic()
         correlation_id = f"req-{uuid.uuid4().hex[:12]}"
 
         if req.async_mode:
-            deadline = None
-            if self.store is None:
-                artifact_id = f"art_{uuid.uuid4().hex[:12]}"
-            else:
-                from khonliang_bus.store_client import StoreError
-
-                try:
-                    reserved = await self.store.artifact_reserve(
-                        kind="async_request_result", producer=agent_id,
-                        session_id=req.session_id or "",
-                        ttl=math.ceil(req.timeout) + 90,
-                        idempotency_key=uuid.uuid4().hex,
-                    )
-                except StoreError as exc:
-                    self.db.finish_trace_step(
-                        trace_id, step=1, status=f"store_{exc.code}",
-                        duration_ms=int((time.monotonic() - t0) * 1000),
-                    )
-                    return {**_store_error(exc), "trace_id": trace_id}
-                artifact_id = reserved["id"]
-                self.db.create_async_request(artifact_id, trace_id)
-                deadline = asyncio.get_running_loop().time() + req.timeout
+            try:
+                reserved = await self.store.artifact_reserve(
+                    kind="async_request_result", producer=agent_id,
+                    session_id=req.session_id or "",
+                    ttl=math.ceil(req.timeout) + 90,
+                    idempotency_key=uuid.uuid4().hex,
+                )
+            except StoreError as exc:
+                self.db.finish_trace_step(
+                    trace_id, step=1, status=f"store_{exc.code}",
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                )
+                return {**_store_error(exc), "trace_id": trace_id}
+            artifact_id = reserved["id"]
+            self.db.create_async_request(artifact_id, trace_id)
+            deadline = asyncio.get_running_loop().time() + req.timeout
             duration_ms = int((time.monotonic() - t0) * 1000)
             self.db.finish_trace_step(
                 trace_id,
@@ -1768,10 +1710,9 @@ class BusServer:
             )
             self._async_request_tasks.add(task)
             task.add_done_callback(self._finish_async_request_task)
-            if self.store is not None:
-                task.add_done_callback(
-                    lambda task: self._interrupt_async_request(task, artifact_id, trace_id)
-                )
+            task.add_done_callback(
+                lambda task: self._interrupt_async_request(task, artifact_id, trace_id)
+            )
             return {
                 "status": "accepted",
                 "trace_id": trace_id,
@@ -1781,10 +1722,7 @@ class BusServer:
                     "kind": "async_request_result",
                     "available": False,
                 },
-                "message": (
-                    "request accepted; result artifact will be created when complete"
-                    if self.store is None else "request accepted; result artifact is reserved"
-                ),
+                "message": "request accepted; result artifact is reserved",
             }
 
         return await self._dispatch_resolved_request(
@@ -1805,7 +1743,7 @@ class BusServer:
         trace_id: str,
         correlation_id: str,
         artifact_id: str,
-        deadline: float | None,
+        deadline: float,
     ) -> None:
         try:
             async with asyncio.timeout_at(deadline):
@@ -1832,12 +1770,12 @@ class BusServer:
         trace_id: str,
         correlation_id: str,
         artifact_id: str,
-        deadline: float | None,
+        deadline: float,
     ) -> None:
         t0 = time.monotonic()
         try:
             async with asyncio.timeout_at(deadline):
-                if deadline is not None and deadline <= asyncio.get_running_loop().time():
+                if deadline <= asyncio.get_running_loop().time():
                     raise TimeoutError("async request deadline exceeded")
                 response = await self._dispatch_resolved_request(
                     req=req,
@@ -1848,26 +1786,12 @@ class BusServer:
                     t0=t0,
                 )
         except Exception as e:
-            error = "async request deadline exceeded" if deadline is not None and isinstance(e, TimeoutError) else str(e)
+            error = "async request deadline exceeded" if isinstance(e, TimeoutError) else str(e)
             response = {"error": error, "trace_id": trace_id}
-            if deadline is None:
-                self.db.finish_trace_step(
-                    trace_id, 1, "failed", int((time.monotonic() - t0) * 1000), str(e),
-                )
-            if deadline is None or not isinstance(e, TimeoutError):
-                logger.exception("Async request %s failed before artifact creation", trace_id)
+            if not isinstance(e, TimeoutError):
+                logger.exception("Async request %s failed before result commit", trace_id)
 
-        if deadline is not None:
-            await self._commit_async_request_result(req, agent_id, trace_id, artifact_id, response, t0)
-            return
-
-        self._store_async_request_artifact(
-            req=req,
-            agent_id=agent_id,
-            trace_id=trace_id,
-            artifact_id=artifact_id,
-            response=response,
-        )
+        await self._commit_async_request_result(req, agent_id, trace_id, artifact_id, response, t0)
 
     async def _dispatch_resolved_request(
         self,
@@ -1879,11 +1803,10 @@ class BusServer:
         correlation_id: str,
         t0: float,
     ) -> dict:
-        store_async = self.store is not None and req.async_mode
-        store_target = self.store is not None and agent_id == "store-primary"
+        store_target = agent_id == "store-primary"
 
         def finish(status: str, duration_ms: int, error: str = "") -> None:
-            if not store_async:
+            if not req.async_mode:
                 self.db.finish_trace_step(trace_id, 1, status, duration_ms, "" if store_target else error)
 
         # Prefer WebSocket if the agent is connected that way
@@ -1917,9 +1840,9 @@ class BusServer:
         }
 
         attempt = 0
-        # Store writes and Store-mode async operations must not be replayed
-        # by the ordinary HTTP dispatch retry policy.
-        one_attempt = store_async or store_target
+        # Store writes and async operations must not be replayed by the
+        # ordinary HTTP dispatch retry policy.
+        one_attempt = req.async_mode or store_target
         max_attempts = 1 if one_attempt else int(self._retry_config.get("max_attempts", 3))
         delay = float(self._retry_config.get("delay", 2.0))
 
@@ -1993,10 +1916,6 @@ class BusServer:
         self, req: RequestMessage, agent_id: str, trace_id: str, artifact_id: str,
         response: dict[str, Any], t0: float,
     ) -> None:
-        from khonliang_bus.store_client import StoreError, StoreUnavailable
-
-        store = self.store
-        assert store is not None
         status, title, content, metadata = self._async_result_payload(
             req=req, agent_id=agent_id, trace_id=trace_id, response=response,
         )
@@ -2009,14 +1928,14 @@ class BusServer:
         del body
         error_code = None
         try:
-            committed = await store.artifact_commit(
+            committed = await self.store.artifact_commit(
                 artifact_id, content=content, title=title, metadata=metadata,
             )
             if (committed["id"], committed["sha256"], committed["size"]) != (artifact_id, sha256, size):
                 raise StoreUnavailable("unconfirmed result artifact commit")
         except StoreUnavailable:
             try:
-                meta = await store.artifact_metadata(artifact_id)
+                meta = await self.store.artifact_metadata(artifact_id)
                 if (meta["id"], meta["sha256"], meta["size_bytes"]) != (artifact_id, sha256, size):
                     error_code = "store_unavailable"
             except StoreError:
@@ -2071,33 +1990,6 @@ class BusServer:
         return status, f"Async result for {agent_id}.{req.operation}", json.dumps(
             payload, indent=2, sort_keys=True,
         ), metadata
-
-    def _store_async_request_artifact(
-        self,
-        *,
-        req: RequestMessage,
-        agent_id: str,
-        trace_id: str,
-        artifact_id: str,
-        response: dict[str, Any],
-    ) -> None:
-        try:
-            _, title, content, metadata = self._async_result_payload(
-                req=req, agent_id=agent_id, trace_id=trace_id, response=response,
-            )
-            self.artifacts.create(
-                kind="async_request_result",
-                title=title,
-                content=content,
-                producer=agent_id,
-                session_id=req.session_id or "",
-                trace_id=trace_id,
-                content_type="application/json",
-                metadata=metadata,
-                artifact_id=artifact_id,
-            )
-        except Exception:
-            logger.exception("Failed to store async request artifact %s", artifact_id)
 
     def _finish_async_request_task(self, task: asyncio.Task) -> None:
         self._async_request_tasks.discard(task)
@@ -2894,118 +2786,6 @@ class BusServer:
             "unavailable_flows": len(validated["unavailable"]),
         }
 
-    # -- artifacts --
-
-    async def create_artifact(self, req: ArtifactCreateRequest) -> dict:
-        if self.store is not None:
-            if req.id:
-                from khonliang_bus.store_client import StoreInvalid
-
-                raise StoreInvalid("Store assigns artifact IDs")
-            return await self.store.artifact_create(**req.model_dump(exclude={"id"}))
-        try:
-            return await run_in_threadpool(
-                self.artifacts.create,
-                kind=req.kind,
-                title=req.title,
-                content=req.content,
-                producer=req.producer,
-                session_id=req.session_id,
-                trace_id=req.trace_id,
-                content_type=req.content_type,
-                metadata=req.metadata,
-                source_artifacts=req.source_artifacts,
-                artifact_id=req.id,
-                ttl=req.ttl,
-            )
-        except ValueError as e:
-            return {"error": str(e)}
-
-    async def list_artifacts(
-        self,
-        session_id: str = "",
-        kind: str = "",
-        producer: str = "",
-        limit: int = 20,
-    ) -> list[dict]:
-        if self.store is not None:
-            result = await self.store.artifact_list(
-                session_id=session_id, kind=kind, producer=producer, limit=limit,
-            )
-            return result["artifacts"]
-        return await run_in_threadpool(
-            self.artifacts.list,
-            session_id=session_id,
-            kind=kind,
-            producer=producer,
-            limit=limit,
-        )
-
-    async def artifact_metadata(self, artifact_id: str) -> dict:
-        if self.store is not None:
-            return await self.store.artifact_metadata(artifact_id)
-        meta = await run_in_threadpool(self.artifacts.metadata, artifact_id)
-        if meta is None:
-            return {"error": "artifact not found"}
-        return meta
-
-    async def artifact_view(self, artifact_id: str, view: str, **kwargs: Any) -> dict:
-        if self.store is not None:
-            return await getattr(self.store, f"artifact_{view}")(artifact_id, **kwargs)
-        return await run_in_threadpool(self._legacy_artifact_view, artifact_id, view, **kwargs)
-
-    def _legacy_artifact_view(self, artifact_id: str, view: str, **kwargs: Any) -> dict:
-        meta = self.artifacts.metadata(artifact_id)
-        if meta is None:
-            return {"error": "artifact not found"}
-        try:
-            if view == "head":
-                return view_response(meta, self.artifacts.head(artifact_id, **kwargs))
-            if view == "tail":
-                return view_response(meta, self.artifacts.tail(artifact_id, **kwargs))
-            if view == "get":
-                return view_response(meta, self.artifacts.get(artifact_id, **kwargs))
-            if view == "grep":
-                return view_response(meta, self.artifacts.grep(artifact_id, **kwargs))
-            if view == "excerpt":
-                return view_response(meta, self.artifacts.excerpt(artifact_id, **kwargs))
-        except ValueError as e:
-            return {"error": str(e)}
-        return {"error": f"unknown artifact view: {view}"}
-
-    async def distill_artifact(self, artifact_id: str, req: ArtifactDistillRequest) -> dict:
-        if self.store is not None:
-            return await self.store.artifact_distill(artifact_id, **req.model_dump())
-        try:
-            return await run_in_threadpool(
-                self.artifacts.distill,
-                artifact_id,
-                mode=req.mode,
-                purpose=req.purpose,
-                max_chars=req.max_chars,
-                cache=req.cache,
-                cache_ttl_seconds=req.cache_ttl_seconds,
-            )
-        except KeyError:
-            return {"error": "artifact not found"}
-        except ValueError as e:
-            return {"error": str(e)}
-
-    async def distill_many_artifacts(self, req: ArtifactDistillManyRequest) -> dict:
-        if self.store is not None:
-            return await self.store.artifact_distill_many(**req.model_dump())
-        try:
-            return await run_in_threadpool(
-                self.artifacts.distill_many,
-                req.ids,
-                purpose=req.purpose,
-                max_chars=req.max_chars,
-            )
-        except ValueError as e:
-            return {"error": str(e)}
-        except KeyError as e:
-            return {"error": f"artifact not found: {e.args[0]}"}
-
     # -- flow orchestration (Step 6) --
 
     async def execute_flow(self, req: FlowRequest) -> dict:
@@ -3650,7 +3430,8 @@ def _summarize_diagnose_enrichment(payload: dict[str, Any] | None) -> str | None
 
 
 def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = None) -> FastAPI:
-    db = BusDB(db_path)
+    artifact_config = (config or {}).get("artifacts") or {}
+    db = BusDB(db_path, legacy_table_dropped_ok=artifact_config.get("legacy_table_dropped_ok", False))
     bus = BusServer(db, config)
 
     from contextlib import asynccontextmanager
@@ -3680,19 +3461,9 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
 
     app = FastAPI(title="khonliang-bus", version="0.2.0", lifespan=lifespan)
 
-    @app.exception_handler(ArtifactWritesFenced)
-    async def artifact_writes_fenced(_request: Request, exc: ArtifactWritesFenced):
-        return JSONResponse(
-            status_code=503,
-            content={"error": {"code": "artifact_writes_fenced", "message": str(exc)}},
-        )
-
-    if bus.store is not None:
-        from khonliang_bus.store_client import StoreError
-
-        @app.exception_handler(StoreError)
-        async def store_error(_request: Request, exc: StoreError):
-            return JSONResponse(status_code=_STORE_HTTP_STATUS[exc.code], content=_store_error(exc))
+    @app.exception_handler(StoreError)
+    async def store_error(_request: Request, exc: StoreError):
+        return JSONResponse(status_code=_STORE_HTTP_STATUS[exc.code], content=_store_error(exc))
 
     async def _dispatch_log_operation(
         agent: str, operation: str, args: dict, timeout: float
@@ -3917,16 +3688,14 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
     @app.post("/v1/request")
     async def request(req: RequestMessage):
         result = await bus.handle_request(req)
-        if req.async_mode and bus.store is not None:
+        if req.async_mode:
             error = result.get("error")
             if isinstance(error, dict) and error.get("code", "").startswith("store_"):
                 return JSONResponse(
                     status_code=_STORE_HTTP_STATUS[error["code"].removeprefix("store_")],
                     content=result,
                 )
-        if req.async_mode or bus.store is None:
-            return result
-        return {**result, "artifacts_backend": "store"}
+        return result
 
     @app.get("/v1/request/{artifact_id}")
     def request_status(artifact_id: str):
@@ -4419,138 +4188,11 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
 
     @app.post("/v1/flow")
     async def execute_flow(req: FlowRequest):
-        result = await bus.execute_flow(req)
-        return result if bus.store is None else {**result, "artifacts_backend": "store"}
+        return await bus.execute_flow(req)
 
     @app.get("/v1/matrix")
     def matrix():
         return bus.get_interaction_matrix()
-
-    # -- artifacts --
-
-    @app.post("/v1/admin/artifacts/write-fence")
-    async def fence_artifact_writes(request: Request):
-        token = os.environ.get("KHONLIANG_BUS_ARTIFACT_ADMIN_TOKEN")
-        if not token:
-            raise HTTPException(status_code=403, detail="artifact admin endpoint disabled")
-        authorization = request.headers.get("authorization", "")
-        if not hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
-            raise HTTPException(status_code=401, detail="invalid artifact admin token")
-        # Same event loop as async admission: no new task can be admitted
-        # between this check and enabling the fence.
-        if any(not task.done() for task in bus._async_request_tasks):
-            raise HTTPException(status_code=409, detail="drain pending async requests first")
-        bus.artifacts.fence_writes()
-        return {"write_fence": True}
-
-    @app.post("/v1/artifacts")
-    async def create_artifact(req: ArtifactCreateRequest):
-        result = await bus.create_artifact(req)
-        if "error" in result:
-            raise HTTPException(status_code=422, detail=result["error"])
-        return result
-
-    @app.get("/v1/artifacts")
-    async def list_artifacts(
-        session_id: str = "",
-        kind: str = "",
-        producer: str = "",
-        limit: int = 20,
-    ):
-        return await bus.list_artifacts(
-            session_id=session_id,
-            kind=kind,
-            producer=producer,
-            limit=limit,
-        )
-
-    @app.get("/v1/artifacts/{artifact_id}")
-    async def artifact_metadata(artifact_id: str):
-        result = await bus.artifact_metadata(artifact_id)
-        if "error" in result:
-            raise HTTPException(status_code=404, detail=result["error"])
-        return result
-
-    @app.get("/v1/artifacts/{artifact_id}/head")
-    async def artifact_head(artifact_id: str, lines: int = 80, max_chars: int = 4000):
-        result = await bus.artifact_view(
-            artifact_id, "head", lines=lines, max_chars=max_chars
-        )
-        if "error" in result:
-            raise HTTPException(status_code=404, detail=result["error"])
-        return result
-
-    @app.get("/v1/artifacts/{artifact_id}/tail")
-    async def artifact_tail(artifact_id: str, lines: int = 80, max_chars: int = 4000):
-        result = await bus.artifact_view(
-            artifact_id, "tail", lines=lines, max_chars=max_chars
-        )
-        if "error" in result:
-            raise HTTPException(status_code=404, detail=result["error"])
-        return result
-
-    @app.get("/v1/artifacts/{artifact_id}/content")
-    async def artifact_content(artifact_id: str, offset: int = 0, max_chars: int = 4000):
-        result = await bus.artifact_view(
-            artifact_id, "get", offset=offset, max_chars=max_chars
-        )
-        if "error" in result:
-            raise HTTPException(status_code=404, detail=result["error"])
-        return result
-
-    @app.get("/v1/artifacts/{artifact_id}/grep")
-    async def artifact_grep(
-        artifact_id: str,
-        pattern: str,
-        context_lines: int = 10,
-        max_matches: int = 10,
-        max_chars: int = 4000,
-    ):
-        result = await bus.artifact_view(
-            artifact_id,
-            "grep",
-            pattern=pattern,
-            context_lines=context_lines,
-            max_matches=max_matches,
-            max_chars=max_chars,
-        )
-        if "error" in result:
-            raise HTTPException(status_code=404, detail=result["error"])
-        return result
-
-    @app.get("/v1/artifacts/{artifact_id}/excerpt")
-    async def artifact_excerpt(
-        artifact_id: str,
-        start_line: int,
-        end_line: int,
-        max_chars: int = 4000,
-    ):
-        result = await bus.artifact_view(
-            artifact_id,
-            "excerpt",
-            start_line=start_line,
-            end_line=end_line,
-            max_chars=max_chars,
-        )
-        if "error" in result:
-            raise HTTPException(status_code=404, detail=result["error"])
-        return result
-
-    @app.post("/v1/artifacts/distill_many")
-    async def artifact_distill_many(req: ArtifactDistillManyRequest):
-        result = await bus.distill_many_artifacts(req)
-        if "error" in result:
-            status = 404 if "not found" in result["error"] else 422
-            raise HTTPException(status_code=status, detail=result["error"])
-        return result
-
-    @app.post("/v1/artifacts/{artifact_id}/distill")
-    async def artifact_distill(artifact_id: str, req: ArtifactDistillRequest):
-        result = await bus.distill_artifact(artifact_id, req)
-        if "error" in result:
-            status = 404 if "not found" in result["error"] else 422
-            raise HTTPException(status_code=status, detail=result["error"])
-        return result
 
     # -- observability --
 
