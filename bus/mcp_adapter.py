@@ -46,6 +46,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from bus.response_envelope import (
     build_response_envelope,
     dumps_envelope,
+    dumps_store_failure,
     extract_response_budget,
     serialize_result,
 )
@@ -1610,6 +1611,7 @@ class BusMCPAdapter:
                 operation=skill_name,
                 result=result.get("result", ""),
                 budget=budget,
+                store_backend=result.get("artifacts_backend") == "store",
             )
 
         return True
@@ -1677,6 +1679,7 @@ class BusMCPAdapter:
                 operation=flow_name,
                 result=result.get("result", ""),
                 budget=budget,
+                store_backend=result.get("artifacts_backend") == "store",
             )
 
     # -- Control-plane helpers --
@@ -1842,6 +1845,19 @@ class BusMCPAdapter:
         except Exception as e:
             return {"error": str(e)}
 
+    async def request(
+        self, *, agent_id: str, operation: str, args: dict[str, Any],
+        timeout: float, response_mode: str,
+    ) -> dict:
+        """StoreClient requester on the adapter's existing Bus transport."""
+        return await self._async_post("/v1/request", {
+            "agent_id": agent_id,
+            "operation": operation,
+            "args": args,
+            "timeout": timeout,
+            "response_mode": response_mode,
+        }, http_timeout=timeout + 5.0)
+
     async def _format_tool_result(
         self,
         *,
@@ -1849,25 +1865,34 @@ class BusMCPAdapter:
         operation: str,
         result: Any,
         budget,
+        store_backend: bool = False,
     ) -> str:
         """Return a bounded envelope for dynamic skill and flow outputs."""
         text, content_type = serialize_result(result)
         artifact = None
         if len(text) > budget.max_chars:
-            artifact = await self._async_post(
-                "/v1/artifacts",
-                {
-                    "kind": "tool_result",
-                    "title": f"{producer}.{operation} result",
-                    "content": text,
-                    "producer": producer,
-                    "content_type": content_type,
-                    "metadata": {
-                        "operation": operation,
-                        "mcp_tool": f"{producer}.{operation}",
-                    },
+            fields = {
+                "kind": "tool_result",
+                "title": f"{producer}.{operation} result",
+                "content": text,
+                "producer": producer,
+                "content_type": content_type,
+                "metadata": {
+                    "operation": operation,
+                    "mcp_tool": f"{producer}.{operation}",
                 },
-            )
+            }
+            if store_backend:
+                from khonliang_bus.store_client import StoreClient, StoreError, StoreUnavailable
+
+                try:
+                    artifact = await StoreClient(self).artifact_create(**fields)
+                except StoreUnavailable:
+                    return dumps_store_failure("store_unavailable", text, budget=budget)
+                except StoreError as exc:
+                    return dumps_store_failure(f"store_{exc.code}", text, budget=budget)
+            else:
+                artifact = await self._async_post("/v1/artifacts", fields)
             if artifact and "error" in artifact:
                 logger.warning(
                     "Failed to store artifact for %s.%s: %s",
@@ -1885,6 +1910,7 @@ class BusMCPAdapter:
             text=text,
             budget=budget,
             artifact=artifact,
+            store_backend=store_backend,
             content_type=content_type,
             value=result,  # keep structured results structured (no line-fragmenting)
         )

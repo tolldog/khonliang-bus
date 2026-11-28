@@ -63,6 +63,7 @@ def build_response_envelope(
     text: str,
     budget: ResponseBudget,
     artifact: dict[str, Any] | None = None,
+    store_backend: bool = False,
     content_type: str = "text/plain",
     value: Any = _UNSET,
 ) -> dict[str, Any]:
@@ -119,15 +120,11 @@ def build_response_envelope(
                 "title": artifact.get("title", ""),
                 "size_bytes": artifact.get("size_bytes", 0),
             })
-            # Read-side ``bus_artifact_*`` tools were retired with
-            # khonliang-store Phase 4c — point callers at the
-            # ``store-primary`` skills that own the read surface
-            # now. ``bus_artifact_distill`` stays on the bus until
-            # store grows an equivalent (Phase 5 territory).
+            distill_skill = "store-primary.artifact_distill" if store_backend else "bus_artifact_distill"
             envelope["suggested_next_actions"].extend([
                 f"store-primary.artifact_tail id={artifact_id} lines=80",
                 f"store-primary.artifact_grep id={artifact_id} pattern=<term>",
-                f"bus_artifact_distill id={artifact_id}",
+                f"{distill_skill} id={artifact_id}",
             ])
 
     if omitted:
@@ -144,6 +141,32 @@ def build_response_envelope(
 def dumps_envelope(envelope: dict[str, Any]) -> str:
     """Stable JSON formatting for MCP text responses."""
     return json.dumps(envelope, indent=2, sort_keys=True)
+
+
+def dumps_store_failure(code: str, text: str, *, budget: ResponseBudget) -> str:
+    """Fit the largest loss-marked prefix, budgeting for JSON escaping."""
+    error = json.dumps({"error": code}, separators=(",", ":"))
+    # The typed error is the protocol floor, even for smaller hints.
+    if code != "store_unavailable":
+        return error
+    prefix = '{"status":"store_unavailable","truncated":true,"content":'
+    room = budget.max_chars - len(prefix) - 1  # closing brace
+    if room < 2:  # empty JSON string
+        return error
+
+    # ASCII-escaped JSON has identical byte and character lengths. Raw text
+    # was already over budget, so a truncated string is guaranteed here.
+    lo, hi = 0, min(len(text), room - 2)
+    excerpt = '""'
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = json.dumps(text[:mid])
+        if len(candidate) <= room:
+            excerpt = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return prefix + excerpt + "}"
 
 
 def _summary(text: str, *, producer: str, operation: str) -> str:

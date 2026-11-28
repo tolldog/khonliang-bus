@@ -24,7 +24,7 @@ def bus_client(tmp_path):
     client.post("/v1/register", json={
         "id": "researcher-primary",
         "callback": "http://localhost:9001",
-        "pid": 1,
+        "pid": 0,
         "version": "0.6.4",
         "skills": [
             {"name": "find_papers", "description": "Search for papers"},
@@ -34,7 +34,7 @@ def bus_client(tmp_path):
     client.post("/v1/register", json={
         "id": "developer-primary",
         "callback": "http://localhost:9002",
-        "pid": 2,
+        "pid": 0,
         "version": "0.1.0",
         "skills": [
             {"name": "read_spec", "description": "Parse a spec file"},
@@ -105,8 +105,8 @@ def test_build_registers_bus_tools(adapter):
     # Bus management tools. The seven read-side ``bus_artifact_*``
     # tools (list/metadata/head/tail/get/grep/excerpt) were retired
     # with khonliang-store Phase 4c — operators reach the same data
-    # via ``store-primary.artifact_*`` skills now. Distill tools
-    # remain because store doesn't have an equivalent yet.
+    # via ``store-primary.artifact_*`` skills now. Distill aliases stay
+    # registered for compatibility.
     for bus_tool in (
         "bus_services", "bus_status", "bus_matrix", "bus_flows",
         "bus_topics", "bus_welcome",

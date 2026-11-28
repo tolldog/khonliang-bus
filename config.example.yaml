@@ -1,0 +1,6 @@
+# Artifact settings for the Bus create_app config mapping.
+artifacts:
+  # bus: legacy Bus storage; store: forward to store-primary after importing artifacts.
+  backend: bus
+  # Fence only legacy Bus writes, not writes to Store.
+  write_fence: false
