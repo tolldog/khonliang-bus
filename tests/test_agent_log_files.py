@@ -9,10 +9,13 @@ parent closes its fd copy immediately; children run unbuffered.
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 import time
 from pathlib import Path
+
+import pytest
 
 from bus.db import BusDB
 from bus.server import BusServer
@@ -133,19 +136,28 @@ def test_parent_does_not_hold_log_fd(tmp_path):
     bus.start_agent("a1")
     _wait_exit(bus, "a1")
 
-    target = str(log_dir / "a1.log")
-    held = [
-        fd for fd in os.listdir("/proc/self/fd")
-        if _readlink(f"/proc/self/fd/{fd}") == target
-    ]
-    assert held == []  # no parent-side handle to the agent's log
+    for fd_dir in ("/proc/self/fd", "/dev/fd"):
+        try:
+            descriptors = os.listdir(fd_dir)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            continue
+        break
+    else:
+        pytest.skip("cannot enumerate open descriptors: no /proc/self/fd or /dev/fd")
 
-
-def _readlink(path: str) -> str:
-    try:
-        return os.readlink(path)
-    except OSError:
-        return ""
+    target = (log_dir / "a1.log").stat()
+    for fd in descriptors:
+        if not fd.isdecimal():
+            continue
+        try:
+            opened = os.fstat(int(fd))
+        except OSError as exc:
+            if exc.errno != errno.EBADF:
+                raise
+            # listdir's own descriptor can appear, then close before fstat.
+            continue
+        # Compare file identity: macOS /dev/fd entries are not symlinks.
+        assert not os.path.samestat(opened, target), f"parent still holds agent log fd {fd}"
 
 
 def _cleanup_buslog_handlers():

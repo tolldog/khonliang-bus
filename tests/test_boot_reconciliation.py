@@ -8,6 +8,8 @@ PIDs that no longer exist.
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from bus.db import BusDB
@@ -122,8 +124,8 @@ def test_start_agent_no_longer_already_running_after_reconcile(tmp_path, fake_al
     db.install_agent(
         agent_id="my-agent",
         agent_type="test",
-        command="/bin/true",
-        args=[],
+        command=sys.executable,
+        args=["-c", "pass"],
         cwd="/tmp",
         config="/tmp/cfg.yaml",
     )

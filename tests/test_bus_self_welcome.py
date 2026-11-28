@@ -12,6 +12,7 @@ into the agent registry — so it never becomes a routing / liveness target.
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import pytest
 
@@ -161,7 +162,10 @@ async def test_bus_is_a_reserved_agent_id(tmp_path):
     db = BusDB(str(tmp_path / "b.db"))
     bus = BusServer(db, config={})
 
-    inst = bus.install_agent(InstallRequest(id="bus", agent_type="x", command="/bin/true", args=[], cwd="/tmp", config="/tmp/c.yaml"))
+    inst = bus.install_agent(InstallRequest(
+        id="bus", agent_type="x", command=sys.executable, args=["-c", "pass"],
+        cwd="/tmp", config="/tmp/c.yaml",
+    ))
     assert "reserved" in inst.get("error", "")
 
     reg = await bus.register_agent(RegisterRequest(id="bus", callback="http://x", pid=1))
@@ -175,7 +179,10 @@ def test_boot_purges_preexisting_bus_agent(tmp_path):
     the reservation) must have it purged on boot, not left shadowed."""
     db = BusDB(str(tmp_path / "b.db"))
     # Simulate a pre-reservation catalog row written directly at the db layer.
-    db.install_agent(agent_id="bus", agent_type="x", command="/bin/true", args=[], cwd="/tmp", config="/tmp/c.yaml")
+    db.install_agent(
+        agent_id="bus", agent_type="x", command=sys.executable, args=["-c", "pass"],
+        cwd="/tmp", config="/tmp/c.yaml",
+    )
     db.register_agent(agent_id="bus", agent_type="x", callback_url="cb", pid=0)
     db.set_agent_welcome("bus", {"role": "stale real agent"})
 

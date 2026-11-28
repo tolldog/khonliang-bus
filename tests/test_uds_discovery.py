@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import socket
+import sys
 
 import httpx
 import pytest
@@ -96,29 +97,68 @@ async def test_adapter_tcp_unchanged():
 # ---------------------------------------------------------------------------
 
 
-class _Args:
-    host = "0.0.0.0"
-    port = 8787
+@pytest.mark.parametrize(
+    ("cli", "listen", "expected"),
+    [
+        ([], None, ("127.0.0.1", 8787)),
+        (["--host", "0.0.0.0"], None, ("0.0.0.0", 8787)),
+        ([], ":9999", ("127.0.0.1", 9999)),
+        ([], "127.0.0.1:9999", ("127.0.0.1", 9999)),
+        (["--host", "0.0.0.0"], ":9999", ("0.0.0.0", 9999)),
+        (["--host", "0.0.0.0"], "0.0.0.0:9999", ("0.0.0.0", 9999)),
+        ([], "0.0.0.0:9999", None),
+        (["--host", "127.0.0.1"], "0.0.0.0:9999", None),
+    ],
+)
+def test_main_tcp_bind(monkeypatch, cli, listen, expected):
+    monkeypatch.setattr(sys, "argv", ["bus", "--no-uds", "--log-dir", "", *cli])
+    if listen is None:
+        monkeypatch.delenv("KHONLIANG_BUS_LISTEN", raising=False)
+    else:
+        monkeypatch.setenv("KHONLIANG_BUS_LISTEN", listen)
+    app = object()
+    binds = []
 
+    def fake_create_app(**kwargs):
+        assert expected is not None, "rejected bind must not open a database"
+        return app
 
-def test_resolve_tcp_default(monkeypatch):
-    monkeypatch.delenv("KHONLIANG_BUS_LISTEN", raising=False)
-    assert busmain._resolve_tcp(_Args()) == ("0.0.0.0", 8787)
+    async def fake_serve(actual_app, tcp, uds_path):
+        assert actual_app is app
+        assert uds_path is None
+        binds.append(tcp)
+
+    monkeypatch.setattr(busmain, "create_app", fake_create_app)
+    monkeypatch.setattr(busmain, "_serve", fake_serve)
+    if expected is None:
+        with pytest.raises(SystemExit, match="explicit matching --host"):
+            busmain.main()
+        assert not binds
+    else:
+        busmain.main()
+        assert binds == [expected]
 
 
 def test_resolve_tcp_off(monkeypatch):
     monkeypatch.setenv("KHONLIANG_BUS_LISTEN", "off")
-    assert busmain._resolve_tcp(_Args()) is None
+    assert busmain._resolve_tcp("0.0.0.0", 8787) is None
 
 
-def test_resolve_tcp_override(monkeypatch):
-    monkeypatch.setenv("KHONLIANG_BUS_LISTEN", "127.0.0.1:9999")
-    assert busmain._resolve_tcp(_Args()) == ("127.0.0.1", 9999)
-
-
-def test_resolve_self_url_prefers_tcp():
+@pytest.mark.parametrize(
+    ("host", "address"),
+    [
+        ("0.0.0.0", "127.0.0.1"),
+        ("::", "[::1]"),
+        ("127.0.0.2", "127.0.0.2"),
+        ("::1", "[::1]"),
+        ("192.0.2.5", "192.0.2.5"),
+        ("2001:db8::5", "[2001:db8::5]"),
+        ("localhost", "localhost"),
+    ],
+)
+def test_resolve_self_url_prefers_tcp(host, address):
     from pathlib import Path
-    assert busmain._resolve_self_url(("0.0.0.0", 8787), Path("/x/bus.sock")) == "http://localhost:8787"
+    assert busmain._resolve_self_url((host, 8788), Path("/x/bus.sock")) == f"http://{address}:8788"
 
 
 def test_resolve_self_url_uds_only():

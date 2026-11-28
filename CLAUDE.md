@@ -11,6 +11,10 @@ When working here:
 - Do not restore the retired Go bus path.
 - Keep `.mcp.json`, live database files, logs, and machine-specific paths local.
 - Prefer artifacts for large outputs; MCP responses should stay compact and return refs.
+- Keep the default TCP bind on `127.0.0.1`. Production tolltop needs an
+  explicit `--host 0.0.0.0` in the systemd service command for cross-machine
+  clients; restrict the port to the private authenticated network and expose
+  only the webhook receiver publicly. See [the deployment steps in the README](README.md#tcp-access-from-other-machines).
 
 Validation:
 
