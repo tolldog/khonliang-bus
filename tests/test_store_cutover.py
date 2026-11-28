@@ -197,20 +197,27 @@ async def test_store_requester_does_not_retry_or_trace_artifact_body(monkeypatch
 @pytest.mark.asyncio
 async def test_mcp_store_overflow_creates_canonical_ref(monkeypatch):
     adapter = BusMCPAdapter("http://test")
-    text = "long output " * 400
+    result = {"summary": '🌍\\"\\\n' * 12}
+    text = json.dumps(result, separators=(",", ":"))
+    # Even the compact result fits by itself, but the complete envelope does not.
+    assert len(text) < 255
     create = AsyncMock(return_value={
         "result": {"id": "art_store_overflow", "kind": "tool_result",
-                   "sha256": "sha", "size_bytes": len(text)},
+                   "sha256": "sha", "size_bytes": len(text),
+                   "title": '🌍\\"\\\n' * 1000},
     })
     monkeypatch.setattr(adapter, "_async_post", create)
-    payload = json.loads(await adapter._format_tool_result(
-        producer="agent", operation="skill", result=text,
-        budget=ResponseBudget(max_chars=200), store_backend=True,
-    ))
+    wire = await adapter._format_tool_result(
+        producer="agent", operation="skill", result=result,
+        budget=ResponseBudget(max_chars=255), store_backend=True,
+    )
     await adapter.aclose()
-    assert payload["artifact_ids"] == ["art_store_overflow"]
-    assert payload["refs"][0]["kind"] == "tool_result"
-    assert "store-primary.artifact_distill id=art_store_overflow" in payload["suggested_next_actions"]
+    assert len(wire.encode("utf-8")) <= 255
+    assert json.loads(wire) == {
+        "ok": True, "status": "artifact", "omitted": True,
+        "refs": [{"type": "artifact", "id": "art_store_overflow"}],
+    }
+    assert wire.count("art_store_overflow") == 1
     create.assert_awaited_once()
     path, request = create.await_args.args
     assert path == "/v1/request"
@@ -235,17 +242,18 @@ async def test_mcp_store_unavailable_has_bounded_explicit_preview(store, max_cha
     await adapter.aclose()
     payload = json.loads(wire)
     if max_chars == 2:
-        assert payload == {"error": "store_unavailable"}
+        assert payload == {"error": "budget"}
+        store.artifact_create.assert_not_awaited()
     else:
         assert len(wire.encode()) <= max_chars
-        assert payload["status"] == "store_unavailable"
+        assert payload["error"] == "store_unavailable"
         assert payload["truncated"] is True
-        preview = payload["content"]
+        preview = payload["excerpt"]
         assert preview and result.startswith(preview)
         encoded_next = json.dumps(result[len(preview)], ensure_ascii=True)[1:-1]
         assert len(wire.encode()) + len(encoded_next) > max_chars
-    assert "artifact_ids" not in payload
-    store.artifact_create.assert_awaited_once()
+        store.artifact_create.assert_awaited_once()
+    assert "refs" not in payload
 
 
 @pytest.mark.asyncio
@@ -253,8 +261,9 @@ async def test_mcp_store_overflow_reports_non_outage_error(store):
     adapter = BusMCPAdapter("http://test")
     store.artifact_create.side_effect = store_client.StoreCapacity("full")
     payload = json.loads(await adapter._format_tool_result(
-        producer="agent", operation="skill", result="a" * 300,
-        budget=ResponseBudget(max_chars=100), store_backend=True,
+        producer="agent", operation="skill", result={"content": "a" * 300},
+        budget=ResponseBudget(max_chars=140), store_backend=True,
     ))
     await adapter.aclose()
-    assert payload == {"error": "store_capacity"}
+    assert payload == {"error": "store_capacity", "truncated": True}
+    store.artifact_create.assert_awaited_once()

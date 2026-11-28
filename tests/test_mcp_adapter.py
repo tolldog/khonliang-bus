@@ -490,10 +490,9 @@ def test_skill_proxy_returns_response_envelope(adapter):
     payload = json.loads(_extract_text(result))
     assert payload["ok"] is True
     assert payload["status"] == "ok"
-    assert payload["summary"].startswith("researcher-primary.find_papers:")
     assert payload["content"] == "Found 3 papers\nUse artifact-backed responses."
-    assert payload["artifact_ids"] == []
-    assert payload["omitted"] is False
+    assert "refs" not in payload
+    assert _extract_text(result).count("Found 3 papers") == 1
 
 
 def test_bus_learnings_save_and_list(adapter):
@@ -526,10 +525,9 @@ def test_skill_proxy_structured_result_not_fragmented(adapter):
         "researcher-primary.find_papers",
         {"args": json.dumps({})},
     ))
+    assert not isinstance(result, tuple)  # no duplicate FastMCP structuredContent
     payload = json.loads(_extract_text(result))
-    assert payload["findings"] == []       # not fragmented
-    assert payload["content"] == obj       # structure preserved
-    assert "object with 2 field" in payload["summary"]
+    assert payload == {"ok": True, "status": "ok", "content": obj}
 
 
 def test_skill_proxy_stores_large_result_as_artifact(bus_client):
@@ -556,15 +554,14 @@ def test_skill_proxy_stores_large_result_as_artifact(bus_client):
     ))
     text = _extract_text(result)
     payload = json.loads(text)
-    assert len(text) < 4000
+    assert len(text.encode("utf-8")) <= 1200
     assert payload["omitted"] is True
-    assert payload["truncated"] is True
-    assert payload["metrics"]["raw_chars"] == len(large)
-    assert payload["metrics"]["inline_budget_chars"] == 1200
-    assert payload["artifact_ids"]
+    assert payload["status"] == "artifact"
+    [ref] = payload["refs"]
+    assert ref["type"] == "artifact"
     assert "FAILED test_999" not in text
 
-    artifact = bus_client.get(f"/v1/artifacts/{payload['artifact_ids'][0]}").json()
+    artifact = bus_client.get(f"/v1/artifacts/{ref['id']}").json()
     assert artifact["kind"] == "tool_result"
     assert artifact["producer"] == "developer-primary"
     assert artifact["size_bytes"] == len(large.encode("utf-8"))
@@ -580,6 +577,7 @@ def test_flow_proxy_stores_large_result_as_artifact(bus_client):
             assert body["args"] == {"path": "/tmp/spec.md"}
             return {"result": large}
         if path == "/v1/artifacts":
+            assert json.loads(body["content"]) == large
             response = bus_client.post(path, json=body)
             assert response.status_code == 200
             return response.json()
@@ -593,10 +591,67 @@ def test_flow_proxy_stores_large_result_as_artifact(bus_client):
     ))
     text = _extract_text(result)
     payload = json.loads(text)
-    assert len(text) < 4000
-    assert payload["summary"].startswith("flow.evaluate_spec:")
-    assert payload["artifact_ids"]
-    assert payload["refs"][0]["kind"] == "tool_result"
+    assert not isinstance(result, tuple)
+    assert len(text.encode("utf-8")) <= 1000
+    assert payload["omitted"] is True
+    assert payload["refs"][0]["type"] == "artifact"
+
+
+@pytest.mark.parametrize("tool", ["researcher-primary.find_papers", "evaluate_spec"])
+def test_proxy_rejects_malformed_args_and_impossible_budgets_without_dispatch(adapter, tool):
+    async def unexpected(*args, **kwargs):
+        pytest.fail("invalid input must not dispatch")
+
+    adapter._async_request = adapter._async_post = unexpected
+    mcp = adapter.build()
+    for args, code in (
+        ('{"secret":"' + "private" * 4000, "invalid_args"),
+        ("[1,2]", "invalid_args"),
+        ('{"_response_budget_chars":1}', "budget"),
+    ):
+        result = asyncio.run(mcp.call_tool(tool, {"args": args}))
+        assert _extract_text(result) == json.dumps({"error": code}, separators=(",", ":"))
+
+
+@pytest.mark.parametrize("tool", ["researcher-primary.find_papers", "evaluate_spec"])
+def test_proxy_bounds_raw_errors(adapter, tool):
+    async def failure(*args, **kwargs):
+        return {"error": '🌍\\"\\\n' * 3000, "trace_id": "trace-abc"}
+
+    adapter._async_request = adapter._async_post = failure
+    mcp = adapter.build()
+    result = asyncio.run(mcp.call_tool(tool, {"args": '{"_response_budget_chars":60}'}))
+    wire = _extract_text(result)
+    assert len(wire.encode("utf-8")) <= 60
+    assert json.loads(wire) == {"error": "request_failed", "trace_id": "trace-abc"}
+
+
+def test_skill_proxy_surfaces_rejected_legacy_artifact_write(adapter, monkeypatch):
+    result_body = '🌍\\"\\\n' * 1000
+
+    async def mock_request(*args, **kwargs):
+        return {"result": result_body}
+
+    async def rejected(url, **kwargs):
+        assert url.endswith("/v1/artifacts")
+        # Even with an ID in the response, a rejected HTTP write is not a ref.
+        return httpx.Response(422, request=httpx.Request("POST", url), json={
+            "id": "art_012345abcdef", "detail": "secret rejection detail " * 2000,
+        })
+
+    adapter._async_request = mock_request
+    monkeypatch.setattr(adapter._async_http, "post", rejected)
+    mcp = adapter.build()
+    result = asyncio.run(mcp.call_tool(
+        "researcher-primary.find_papers", {"args": '{"_response_budget_chars":150}'},
+    ))
+    wire = _extract_text(result)
+    payload = json.loads(wire)
+    assert len(wire.encode("utf-8")) <= 150
+    assert payload["error"] == "artifact_storage_failed"
+    assert payload["truncated"] is True
+    assert payload["excerpt"] and result_body.startswith(payload["excerpt"])
+    assert "refs" not in payload and "secret rejection detail" not in wire
 
 
 def test_bus_trace_tool_empty(adapter):
@@ -1613,16 +1668,14 @@ def test_in_args_timeout_hint_silently_drops_non_finite(adapter):
 
 
 def test_skill_timeout_returns_non_empty_error_with_marker(adapter):
-    """Regression: when a call exceeds the cap, the MCP response must be a
-    non-empty string including ``timed_out=true`` — not the historical
-    silent ``{"error": ""}``. Also preserves trace_id when bus supplied one.
-    """
+    """A timed-out call retains a typed marker and Bus trace ID."""
     async def mock_request(agent_id, operation, args, timeout=None):
         # Emulate the shape _async_request returns on httpx.TimeoutException
         return {
             "error": f"mcp transport timeout after {(timeout or 60.0) + 5.0:.1f}s",
             "timed_out": True,
             "timeout_s": timeout or 60.0,
+            "trace_id": "trace-abc123",
         }
 
     adapter._async_request = mock_request
@@ -1631,35 +1684,11 @@ def test_skill_timeout_returns_non_empty_error_with_marker(adapter):
         "researcher-primary.find_papers",
         {"args": json.dumps({"query": "q", "_mcp_timeout": 30})},
     ))
-    text = _extract_text(result)
-    # Non-empty, informative.
-    assert text.strip()
-    assert "error:" in text
-    assert "timed_out=true" in text
-    assert "timeout_s=30" in text
-
-
-def test_format_error_preserves_trace_id():
-    """Trace ids from the bus survive into the rendered error string so
-    operators can cross-reference a usage row recorded server-side even
-    when the MCP channel truncated."""
-    a = BusMCPAdapter("http://testserver")
-    out = a._format_error({
-        "error": "mcp transport timeout after 65.0s",
-        "timed_out": True,
-        "timeout_s": 60.0,
-        "trace_id": "trace-abc123",
-    })
-    assert "timed_out=true" in out
-    assert "trace_id=trace-abc123" in out
-    assert "error: mcp transport timeout" in out
-
-
-def test_format_error_plain_bus_error_stays_simple():
-    """Non-timeout bus errors don't get the timeout marker appended."""
-    a = BusMCPAdapter("http://testserver")
-    out = a._format_error({"error": "agent unreachable"})
-    assert out == "error: agent unreachable"
+    payload = json.loads(_extract_text(result))
+    assert payload["error"] == "timeout"
+    assert payload["timed_out"] is True
+    assert payload["timeout_s"] == 30
+    assert payload["trace_id"] == "trace-abc123"
 
 
 def test_async_request_passes_resolved_timeout_to_bus(monkeypatch):

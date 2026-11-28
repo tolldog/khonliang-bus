@@ -8,24 +8,27 @@ plus artifact references for raw material.
 from __future__ import annotations
 
 import json
+import math
+import re
 from dataclasses import dataclass
 from typing import Any
 
 
-#: Sentinel: distinguishes "no value passed" (use ``text``) from a real ``None``
-#: result (JSON ``null``, which must stay structured in ``content``).
-_UNSET: Any = object()
-
 DEFAULT_INLINE_CHARS = 8000
 HARD_INLINE_CHARS = 16000
 HIGH_DETAIL_INLINE_CHARS = 64000
-SUMMARY_CHARS = 500
-MAX_FINDINGS = 12
+
+# Fixed rejection frame for a requested budget below the protocol minimum.
+# It contains no caller data and is the only response allowed over such a cap.
+BUDGET_ERROR = '{"error":"budget"}'
+MIN_RESPONSE_BYTES = len(BUDGET_ERROR)
+_INLINE_PREFIX = '{"ok":true,"status":"ok","content":'
+_ARTIFACT_ID = re.compile(r"art_[A-Za-z0-9_-]+")
 
 
 @dataclass(frozen=True)
 class ResponseBudget:
-    """Resolved inline response budget."""
+    """Limit on the complete ASCII JSON text, in both characters and bytes."""
 
     max_chars: int = DEFAULT_INLINE_CHARS
     high_detail: bool = False
@@ -37,193 +40,115 @@ def extract_response_budget(args: dict[str, Any]) -> ResponseBudget:
     Agent skills can keep their own ``detail`` semantics. These underscore
     fields are consumed by the bus adapter and are not forwarded to agents.
     """
-    high_detail = bool(args.pop("_allow_high_detail", False))
+    high_detail = args.pop("_allow_high_detail", False) is True
     raw_budget = args.pop("_response_budget_chars", DEFAULT_INLINE_CHARS)
     ceiling = HIGH_DETAIL_INLINE_CHARS if high_detail else HARD_INLINE_CHARS
-    try:
-        max_chars = int(raw_budget)
-    except (TypeError, ValueError):
-        max_chars = DEFAULT_INLINE_CHARS
+    max_chars = DEFAULT_INLINE_CHARS
+    if type(raw_budget) is int:
+        max_chars = raw_budget
+    elif isinstance(raw_budget, str) and re.fullmatch(r"[+-]?[0-9]+", raw_budget.strip()):
+        try:
+            max_chars = int(raw_budget)
+        except ValueError:
+            pass
     return ResponseBudget(max_chars=max(1, min(max_chars, ceiling)), high_detail=high_detail)
 
 
+def _dumps(value: Any) -> str:
+    # ASCII JSON lets us count bytes without encoding a second copy.
+    return json.dumps(value, separators=(",", ":"), allow_nan=False)
+
+
 def serialize_result(value: Any) -> tuple[str, str]:
-    """Return ``(text, content_type)`` for an arbitrary agent result."""
-    if isinstance(value, str):
-        return value, "text/plain"
-    return json.dumps(value, indent=2, sort_keys=True), "application/json"
+    """Encode the result once; reuse structured JSON as the artifact body."""
+    return _dumps(value), "text/plain" if isinstance(value, str) else "application/json"
 
 
-def build_response_envelope(
-    *,
-    ok: bool,
-    status: str,
-    producer: str,
-    operation: str,
-    text: str,
-    budget: ResponseBudget,
-    artifact: dict[str, Any] | None = None,
-    store_backend: bool = False,
-    content_type: str = "text/plain",
-    value: Any = _UNSET,
-) -> dict[str, Any]:
-    """Build the standard compact envelope returned to MCP clients.
-
-    ``findings`` is a LINE-ORIENTED PREVIEW of text content only. Structured
-    (JSON) results are never chopped into per-line fragments — they live whole
-    in ``content`` (as the object, so callers don't reassemble) when they fit,
-    or in an artifact + bounded excerpt when they don't. Pass ``value`` (the
-    original result) so structured content stays structured
-    (fr_khonliang-bus_c989e906).
-    """
-    # Structured handling requires the actual object (``value``) so we can keep
-    # it intact in ``content``. A caller passing pre-serialized JSON text WITHOUT
-    # value keeps the old text behavior (line-oriented preview) — no back-compat
-    # break, and the only production caller (the adapter) always passes value.
-    has_value = value is not _UNSET
-    structured = has_value and content_type == "application/json"
-    omitted = len(text) > budget.max_chars
-    if structured:
-        # No line-oriented preview for structured data — reassembling JSON
-        # fragments wastes the very inline budget the envelope protects.
-        findings: list[str] = []
-        summary = _structured_summary(value, producer=producer, operation=operation)
-    else:
-        findings = _findings(text, budget.max_chars, compact=not omitted)
-        summary = _summary(text, producer=producer, operation=operation)
-    envelope: dict[str, Any] = {
-        "ok": ok,
-        "status": status,
-        "summary": summary,
-        "findings": findings,
-        "refs": [],
-        "artifact_ids": [],
-        "suggested_next_actions": [],
-        "truncated": omitted,
-        "omitted": omitted,
-        "metrics": {
-            "raw_chars": len(text),
-            "raw_bytes": len(text.encode("utf-8")),
-            "inline_budget_chars": budget.max_chars,
-            "content_type": content_type,
-        },
-    }
-
-    if artifact:
-        artifact_id = str(artifact.get("id", ""))
-        if artifact_id:
-            envelope["artifact_ids"].append(artifact_id)
-            envelope["refs"].append({
-                "type": "artifact",
-                "id": artifact_id,
-                "kind": artifact.get("kind", ""),
-                "title": artifact.get("title", ""),
-                "size_bytes": artifact.get("size_bytes", 0),
-            })
-            distill_skill = "store-primary.artifact_distill" if store_backend else "bus_artifact_distill"
-            envelope["suggested_next_actions"].extend([
-                f"store-primary.artifact_tail id={artifact_id} lines=80",
-                f"store-primary.artifact_grep id={artifact_id} pattern=<term>",
-                f"{distill_skill} id={artifact_id}",
-            ])
-
-    if omitted:
-        # Too big to inline — full payload is in the artifact; give a bounded
-        # text excerpt regardless of shape (structured excerpt stays a string).
-        envelope["excerpt"] = _bounded_excerpt(text, budget.max_chars)
-    elif structured:  # implies has_value
-        envelope["content"] = value  # keep the object/array/null — no reassembly
-    else:
-        envelope["content"] = text
-    return envelope
+def dumps_inline(encoded: str, budget: ResponseBudget) -> str | None:
+    """Embed an already serialized JSON value as content if the envelope fits."""
+    if len(_INLINE_PREFIX) + len(encoded) + 1 <= budget.max_chars:
+        return _INLINE_PREFIX + encoded + "}"
+    return None
 
 
-def dumps_envelope(envelope: dict[str, Any]) -> str:
-    """Stable JSON formatting for MCP text responses."""
-    return json.dumps(envelope, indent=2, sort_keys=True)
+def _artifact_wire(artifact_id: str) -> str:
+    return _dumps({
+        "ok": True, "status": "artifact", "omitted": True,
+        "refs": [{"type": "artifact", "id": artifact_id}],
+    })
 
 
-def dumps_store_failure(code: str, text: str, *, budget: ResponseBudget) -> str:
-    """Fit the largest loss-marked prefix, budgeting for JSON escaping."""
-    error = json.dumps({"error": code}, separators=(",", ":"))
-    # The typed error is the protocol floor, even for smaller hints.
-    if code != "store_unavailable":
-        return error
-    prefix = '{"status":"store_unavailable","truncated":true,"content":'
+# Both backends allocate new IDs with this shape. Don't write an artifact when
+# there is no room to communicate even the generated ID.
+MIN_ARTIFACT_BYTES = len(_artifact_wire("art_000000000000"))
+
+
+def dumps_artifact_ref(artifact_id: object, *, budget: ResponseBudget) -> str | None:
+    """Render a confirmed ID only; never copy arbitrary backend metadata."""
+    if not isinstance(artifact_id, str):
+        return None
+    if len(artifact_id) > budget.max_chars:
+        return BUDGET_ERROR
+    if not _ARTIFACT_ID.fullmatch(artifact_id):
+        return None
+    wire = _artifact_wire(artifact_id)
+    return wire if len(wire) <= budget.max_chars else BUDGET_ERROR
+
+
+def dumps_error(code: str, *, budget: ResponseBudget = ResponseBudget()) -> str:
+    """Render a local typed error code, never raw input or transport exceptions."""
+    wire = _dumps({"error": code})
+    return wire if len(wire) <= budget.max_chars else BUDGET_ERROR
+
+
+def dumps_request_error(result: object, *, budget: ResponseBudget = ResponseBudget()) -> str:
+    """Fit typed request status first, adding diagnostics only if they fit."""
+    if not isinstance(result, dict):
+        return dumps_error("request_failed", budget=budget)
+    timed_out = result.get("timed_out") is True
+    code = "timeout" if timed_out else "request_failed"
+    fields: dict[str, Any] = {"error": code}
+    wire = dumps_error(code, budget=budget)
+    if wire == BUDGET_ERROR:
+        return wire
+
+    timeout = result.get("timeout_s")
+    trace_id = result.get("trace_id")
+    message = result.get("error")
+    if timed_out:
+        fields["timed_out"] = True
+        if (
+            (type(timeout) is float and math.isfinite(timeout))
+            or (type(timeout) is int and timeout.bit_length() < 64)
+        ):
+            fields["timeout_s"] = timeout
+    if isinstance(trace_id, str) and len(trace_id) <= budget.max_chars:
+        fields["trace_id"] = trace_id
+    if isinstance(message, str) and len(message) <= budget.max_chars:
+        fields["message"] = message
+    for field in ("message", "timeout_s", "trace_id", "timed_out"):
+        candidate = _dumps(fields)
+        if len(candidate) <= budget.max_chars:
+            return candidate
+        fields.pop(field, None)
+    return wire
+
+
+def dumps_storage_failure(code: str, result: Any, *, budget: ResponseBudget) -> str:
+    """Return explicit failure, with an optional escaped plain-text prefix."""
+    wire = _dumps({"error": code, "truncated": True})
+    if len(wire) > budget.max_chars:
+        return dumps_error(code, budget=budget)
+    if not isinstance(result, str):
+        return wire
+
+    prefix = wire[:-1] + ',"excerpt":'
     room = budget.max_chars - len(prefix) - 1  # closing brace
-    if room < 2:  # empty JSON string
-        return error
-
-    # ASCII-escaped JSON has identical byte and character lengths. Raw text
-    # was already over budget, so a truncated string is guaranteed here.
-    lo, hi = 0, min(len(text), room - 2)
-    excerpt = '""'
+    lo, hi = 1, min(len(result), room - 2)
     while lo <= hi:
         mid = (lo + hi) // 2
-        candidate = json.dumps(text[:mid])
-        if len(candidate) <= room:
-            excerpt = candidate
+        if len(_dumps(result[:mid])) <= room:
             lo = mid + 1
         else:
             hi = mid - 1
-    return prefix + excerpt + "}"
-
-
-def _summary(text: str, *, producer: str, operation: str) -> str:
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped:
-            if len(stripped) > SUMMARY_CHARS:
-                stripped = stripped[:SUMMARY_CHARS].rstrip() + "..."
-            return f"{producer}.{operation}: {stripped}"
-    return f"{producer}.{operation}: empty response"
-
-
-def _structured_summary(value: Any, *, producer: str, operation: str) -> str:
-    """One-line summary for a structured result — a shape description, not a
-    line of JSON (the object itself is in ``content``)."""
-    prefix = f"{producer}.{operation}:"
-    if isinstance(value, dict):
-        n = len(value)
-        if not n:
-            summary = f"{prefix} empty object"
-        else:
-            keys = ", ".join(str(k) for k in list(value)[:5])
-            more = ", ..." if n > 5 else ""
-            summary = f"{prefix} object with {n} field(s) ({keys}{more})"
-    elif isinstance(value, list):
-        summary = f"{prefix} array of {len(value)} item(s)"
-    elif value is None:
-        summary = f"{prefix} null"
-    else:
-        summary = f"{prefix} {type(value).__name__}"
-    # Same bound as _summary — long keys must not blow the inline budget.
-    if len(summary) > SUMMARY_CHARS:
-        summary = summary[:SUMMARY_CHARS].rstrip() + "..."
-    return summary
-
-
-def _findings(text: str, max_chars: int, *, compact: bool) -> list[str]:
-    limit = 500 if compact else max(200, min(max_chars // 2, 4000))
-    max_findings = 3 if compact else MAX_FINDINGS
-    findings: list[str] = []
-    used = 0
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        remaining = limit - used
-        if remaining <= 0 or len(findings) >= max_findings:
-            break
-        if len(stripped) > remaining:
-            stripped = stripped[:remaining].rstrip() + "..."
-        findings.append(stripped)
-        used += len(stripped)
-    return findings
-
-
-def _bounded_excerpt(text: str, max_chars: int) -> str:
-    excerpt_chars = max(200, min(max_chars // 2, 4000))
-    if len(text) <= excerpt_chars:
-        return text
-    return text[:excerpt_chars].rstrip() + "\n... omitted; request artifact excerpt for more ..."
+    return prefix + _dumps(result[:hi]) + "}" if hi > 0 else wire
