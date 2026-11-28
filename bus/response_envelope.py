@@ -78,7 +78,7 @@ def _artifact_wire(artifact_id: str) -> str:
     })
 
 
-# Both backends allocate new IDs with this shape. Don't write an artifact when
+# Store allocates new IDs with this shape. Don't write an artifact when
 # there is no room to communicate even the generated ID.
 MIN_ARTIFACT_BYTES = len(_artifact_wire("art_000000000000"))
 

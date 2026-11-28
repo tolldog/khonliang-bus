@@ -13,9 +13,10 @@ def test_schema_creates_all_tables(db):
     expected = {
         "installed_agents", "registrations", "skills", "flows",
         "messages", "subscriptions", "dead_letters", "sessions", "traces",
-        "artifacts", "feedback_reports",
+        "async_request_results", "feedback_reports",
     }
     assert expected.issubset(tables)
+    assert not tables.intersection({"artifacts", "artifact_export_mutations"})
 
 
 def test_install_and_retrieve_agent(db):

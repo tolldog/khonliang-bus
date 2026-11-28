@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
+from khonliang_bus.store_client import StoreClient
 
 from bus.server import create_app
 
@@ -183,8 +186,21 @@ def test_agent_ws_request_round_trip(tmp_path):
     assert r["result"] == {"echoed": {"msg": "hello"}}
 
 
-def test_agent_ws_async_request_creates_result_artifact(tmp_path):
-    """Async requests return a receipt and persist the eventual result."""
+def test_agent_ws_async_request_creates_result_artifact(tmp_path, monkeypatch):
+    """Async requests reserve and commit the result in Store."""
+    reserve = AsyncMock(return_value={"id": "art_012345abcdef"})
+    committed_content = {}
+
+    async def commit(artifact_id, *, content, title, metadata):
+        assert artifact_id == "art_012345abcdef"
+        assert title == "Async result for ws-async.echo"
+        assert metadata["status"] == "ok"
+        committed_content.update(json.loads(content))
+        body = content.encode("utf-8")
+        return {"id": artifact_id, "sha256": hashlib.sha256(body).hexdigest(), "size": len(body)}
+
+    monkeypatch.setattr(StoreClient, "artifact_reserve", reserve)
+    monkeypatch.setattr(StoreClient, "artifact_commit", AsyncMock(side_effect=commit))
     app = create_app(db_path=str(tmp_path / "test.db"))
     registered = threading.Event()
 
@@ -224,6 +240,9 @@ def test_agent_ws_async_request_creates_result_artifact(tmp_path):
             assert receipt["status"] == "accepted"
             assert receipt["trace_id"].startswith("t-")
             artifact_id = receipt["artifact_id"]
+            assert artifact_id == "art_012345abcdef"
+            reserve.assert_awaited_once()
+            assert reserve.await_args.kwargs["producer"] == "ws-async"
             assert receipt["artifact"] == {
                 "id": artifact_id,
                 "kind": "async_request_result",
@@ -234,23 +253,21 @@ def test_agent_ws_async_request_creates_result_artifact(tmp_path):
             assert not t.is_alive(), "agent thread did not finish in time"
 
             deadline = time.monotonic() + 5
-            meta = {"error": "artifact not found"}
-            while time.monotonic() < deadline:
-                meta = client.get(f"/v1/artifacts/{artifact_id}").json()
-                if "error" not in meta:
+            while True:
+                status = client.get(f"/v1/request/{artifact_id}").json()
+                if status["status"] != "accepted" or time.monotonic() >= deadline:
                     break
                 time.sleep(0.05)
 
-            assert "error" not in meta
-            assert meta["kind"] == "async_request_result"
-            assert meta["producer"] == "ws-async"
-            assert meta["trace_id"] == receipt["trace_id"]
-            assert meta["metadata"]["status"] == "ok"
+            assert status == {
+                "artifact_id": artifact_id,
+                "trace_id": receipt["trace_id"],
+                "status": "ok",
+                "error_code": None,
+            }
+            assert committed_content["trace_id"] == receipt["trace_id"]
+            assert committed_content["result"] == {"echoed": {"msg": "hello"}}
 
-            content = client.get(f"/v1/artifacts/{artifact_id}/content").json()
-            payload = json.loads(content["text"])
-            assert payload["status"] == "ok"
-            assert payload["result"] == {"echoed": {"msg": "hello"}}
 
 def test_ws_register_persists_welcome(client):
     """fr_khonliang-bus_f96722dd: WS register path must persist welcome

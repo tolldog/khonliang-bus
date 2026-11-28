@@ -211,64 +211,6 @@ CREATE TABLE IF NOT EXISTS async_request_results (
     error_code  TEXT
 );
 
--- Persistent: large outputs and durable evidence. Tool calls return artifact
--- IDs and bounded excerpts instead of inlining raw logs/diffs/files.
-CREATE TABLE IF NOT EXISTS artifacts (
-    id               TEXT PRIMARY KEY,
-    kind             TEXT NOT NULL,
-    title            TEXT NOT NULL,
-    producer         TEXT NOT NULL DEFAULT '',
-    session_id       TEXT NOT NULL DEFAULT '',
-    trace_id         TEXT NOT NULL DEFAULT '',
-    content_type     TEXT NOT NULL DEFAULT 'text/plain',
-    size_bytes       INTEGER NOT NULL,
-    sha256           TEXT NOT NULL,
-    metadata         TEXT NOT NULL DEFAULT '{}',
-    source_artifacts TEXT NOT NULL DEFAULT '[]',
-    content          TEXT NOT NULL,
-    created_at       TEXT NOT NULL DEFAULT (datetime('now')),
-    ttl              TEXT
-);
-
--- Artifact creates are append-only in Bus. Detect violations transactionally
--- so a rowid-based migration never silently skips an update or deletion.
-CREATE TABLE IF NOT EXISTS artifact_export_mutations (
-    seq         INTEGER PRIMARY KEY,
-    artifact_id TEXT NOT NULL,
-    action      TEXT NOT NULL
-);
-CREATE TRIGGER IF NOT EXISTS artifacts_export_log_update AFTER UPDATE ON artifacts
-BEGIN
-    INSERT INTO artifact_export_mutations(artifact_id, action) VALUES (OLD.id, 'update');
-END;
-CREATE TRIGGER IF NOT EXISTS artifacts_export_log_delete AFTER DELETE ON artifacts
-BEGIN
-    INSERT INTO artifact_export_mutations(artifact_id, action) VALUES (OLD.id, 'delete');
-END;
--- SQLite's REPLACE may suppress DELETE triggers; record identity collisions
--- in the same transaction. A rejected duplicate rolls this entry back.
-CREATE TRIGGER IF NOT EXISTS artifacts_export_log_replace BEFORE INSERT ON artifacts
-WHEN EXISTS (SELECT 1 FROM artifacts WHERE id = NEW.id)
-BEGIN
-    INSERT INTO artifact_export_mutations(artifact_id, action) VALUES (NEW.id, 'replace');
-END;
-
-CREATE INDEX IF NOT EXISTS idx_artifacts_session ON artifacts(session_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_artifacts_kind ON artifacts(kind, created_at);
-CREATE INDEX IF NOT EXISTS idx_artifacts_producer ON artifacts(producer, created_at);
--- Partial expression index that backs ArtifactStore._find_cached_distillation.
--- Without it, the JSON-extract predicates degrade to a scan over the
--- distillation set, which grows unbounded for forever-TTL entries.
-CREATE INDEX IF NOT EXISTS idx_artifacts_distillation_cache
-    ON artifacts (
-        json_extract(source_artifacts, '$[0]'),
-        json_extract(metadata, '$.mode'),
-        json_extract(metadata, '$.purpose'),
-        json_extract(metadata, '$.max_chars'),
-        json_extract(metadata, '$.distiller_version')
-    )
-    WHERE kind = 'distillation' AND producer = 'bus';
-
 -- Persistent per-(agent_type, role, model) operational learnings earned through
 -- experience — loaded into an agent's system prompt on register (fr_khonliang-
 -- bus_ffd4cf00). Keyed so a model swap (7B -> 32B) gets a clean slate.
@@ -295,15 +237,36 @@ CREATE INDEX IF NOT EXISTS idx_learnings_lookup
 class BusDB:
     """SQLite database for the bus service."""
 
-    def __init__(self, db_path: str = "data/bus.db"):
+    def __init__(self, db_path: str = "data/bus.db", *, legacy_table_dropped_ok: bool = False):
         self.db_path = db_path
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        self._init_schema(legacy_table_dropped_ok)
 
-    def _init_schema(self) -> None:
+    def _init_schema(self, legacy_table_dropped_ok: bool) -> None:
         with self.conn() as c:
+            self._migrate_remove_legacy_artifacts(c, legacy_table_dropped_ok)
             c.executescript(SCHEMA)
             self._migrate_registrations_launch_columns(c)
+
+    @staticmethod
+    def _migrate_remove_legacy_artifacts(c: sqlite3.Connection, approved: bool) -> None:
+        # Check and drop in one transaction, before normal schema setup.
+        c.execute("BEGIN IMMEDIATE")
+        legacy = c.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' "
+            "AND name COLLATE NOCASE IN ('artifacts', 'artifact_export_mutations') LIMIT 1"
+        ).fetchone()
+        if legacy is None:
+            return
+        if approved is not True:
+            raise RuntimeError(
+                "Legacy Bus artifact tables found. Complete and verify the Store cutover first, "
+                "then back up bus.db and set artifacts.legacy_table_dropped_ok: true "
+                "(CLI: --legacy-table-dropped-ok) to allow their removal."
+            )
+        # SQLite drops the artifact table's indexes and triggers with the table.
+        c.execute("DROP TABLE IF EXISTS artifacts")
+        c.execute("DROP TABLE IF EXISTS artifact_export_mutations")
 
     @staticmethod
     def _migrate_registrations_launch_columns(c: sqlite3.Connection) -> None:
@@ -1249,7 +1212,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     # Parse JSON fields
     for key in (
         "args", "parameters", "requires", "steps", "payload", "context",
-        "retry_with", "metadata", "source_artifacts",
+        "retry_with",
     ):
         if key in d and isinstance(d[key], str):
             try:

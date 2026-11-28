@@ -102,34 +102,16 @@ def test_build_registers_bus_tools(adapter):
     tools = asyncio.run(mcp.list_tools())
     tool_names = {t.name for t in tools}
 
-    # Bus management tools. The seven read-side ``bus_artifact_*``
-    # tools (list/metadata/head/tail/get/grep/excerpt) were retired
-    # with khonliang-store Phase 4c — operators reach the same data
-    # via ``store-primary.artifact_*`` skills now. Distill aliases stay
-    # registered for compatibility.
     for bus_tool in (
         "bus_services", "bus_status", "bus_matrix", "bus_flows",
         "bus_topics", "bus_welcome",
         "bus_trace", "bus_skills", "bus_feedback",
-        "bus_artifact_distill", "bus_artifact_distill_many",
         "bus_start_agent", "bus_stop_agent", "bus_restart_agent",
         "bus_refresh_skills", "bus_force_resync",
     ):
         assert bus_tool in tool_names, f"missing bus tool: {bus_tool}"
 
-    # Lock the deprecation in: the retired tools must NOT be
-    # registered. A regression that re-adds one of them needs to
-    # also touch this list, which forces the conversation about
-    # whether the deprecation is being walked back intentionally.
-    for retired_tool in (
-        "bus_artifact_list", "bus_artifact_metadata",
-        "bus_artifact_head", "bus_artifact_tail",
-        "bus_artifact_get", "bus_artifact_grep",
-        "bus_artifact_excerpt",
-    ):
-        assert retired_tool not in tool_names, (
-            f"deprecated bus tool {retired_tool!r} reappeared in the registry"
-        )
+    assert not any(name.startswith("bus_artifact_") for name in tool_names)
 
 
 def test_build_registers_skill_tools(adapter):
@@ -150,58 +132,6 @@ def test_build_registers_flow_tools(adapter):
 
     # Collaborative flow tool
     assert "evaluate_spec" in tool_names
-
-
-def test_bus_artifact_distill_tool_exposes_cache_args(adapter):
-    """MCP callers must be able to set cache + cache_ttl_seconds on bus_artifact_distill."""
-    mcp = adapter.build()
-    tools = asyncio.run(mcp.list_tools())
-    distill_tools = [t for t in tools if t.name == "bus_artifact_distill"]
-    assert distill_tools, "expected bus_artifact_distill to be registered"
-    props = distill_tools[0].inputSchema.get("properties", {})
-    for arg in ("cache", "cache_ttl_seconds"):
-        assert arg in props, (
-            f"{arg} missing from bus_artifact_distill schema: {sorted(props)}"
-        )
-
-
-def test_bus_artifact_distill_tool_forwards_cache_args(adapter):
-    """The tool must actually forward cache + cache_ttl_seconds in the POST body, not just accept them.
-
-    A regression that drops them from the request payload while keeping
-    them in the function signature would silently break MCP callers; the
-    schema-presence assertion above wouldn't catch it.
-    """
-    captured: dict = {}
-
-    async def fake_post(path, body, http_timeout=None):
-        captured["path"] = path
-        captured["body"] = body
-        return {"ok": True}
-
-    adapter._async_post = fake_post  # type: ignore[assignment]
-    mcp = adapter.build()
-
-    asyncio.run(
-        mcp.call_tool(
-            "bus_artifact_distill",
-            {
-                "id": "art_xyz",
-                "mode": "brief",
-                "purpose": "docs",
-                "max_chars": 1000,
-                "cache": False,
-                "cache_ttl_seconds": 3600,
-            },
-        )
-    )
-
-    assert captured["path"] == "/v1/artifacts/art_xyz/distill"
-    assert captured["body"]["cache"] is False
-    assert captured["body"]["cache_ttl_seconds"] == 3600
-    assert captured["body"]["mode"] == "brief"
-    assert captured["body"]["purpose"] == "docs"
-    assert captured["body"]["max_chars"] == 1000
 
 
 def test_total_tool_count(adapter, tmp_path):
@@ -413,42 +343,6 @@ def test_bus_topics_tool_prefix_filter(bus_client):
     assert "pr.review" not in text
 
 
-def test_artifact_tail_http_route_still_serves(bus_client):
-    """The MCP-side ``bus_artifact_tail`` tool was retired with
-    khonliang-store Phase 4c, but the underlying
-    ``/v1/artifacts/<id>/tail`` HTTP route stays reachable
-    because :class:`khonliang_store.artifacts.BusBackedArtifactStore`
-    uses it as the read fallback inside the store agent's
-    composite backend. Verify the HTTP surface still answers
-    correctly so the composite read path doesn't regress.
-    """
-    create_resp = bus_client.post("/v1/artifacts", json={
-        "kind": "pytest_log",
-        "title": "pytest",
-        "content": "\n".join(f"line {i}" for i in range(20)),
-        "producer": "test",
-    })
-    # Assert the POST succeeded before reading the body so a
-    # future validation change shows up as a clear status-code
-    # mismatch rather than a confusing KeyError on ``created["id"]``.
-    assert create_resp.status_code == 200, (
-        f"artifact create returned {create_resp.status_code}: "
-        f"{create_resp.text}"
-    )
-    created = create_resp.json()
-    assert "id" in created, f"artifact create response missing 'id': {created}"
-
-    resp = bus_client.get(
-        f"/v1/artifacts/{created['id']}/tail",
-        params={"lines": 2, "max_chars": 100},
-    )
-    assert resp.status_code == 200
-    payload = resp.json()
-    assert "line 18" in payload["text"]
-    assert "line 19" in payload["text"]
-    assert payload["artifact"]["kind"] == "pytest_log"
-
-
 def test_bus_feedback_tool(bus_client):
     a = BusMCPAdapter("http://testserver")
     _wire_http(a, bus_client)
@@ -540,10 +434,15 @@ def test_skill_proxy_stores_large_result_as_artifact(bus_client):
         return {"result": large}
 
     async def mock_post(path, body, http_timeout=None):
-        assert path == "/v1/artifacts"
-        response = bus_client.post(path, json=body)
-        assert response.status_code == 200
-        return response.json()
+        assert path == "/v1/request"
+        assert body["agent_id"] == "store-primary"
+        assert body["operation"] == "artifact_create"
+        args = body["args"]
+        assert args["kind"] == "tool_result"
+        assert args["producer"] == "developer-primary"
+        assert args["content"] == large
+        assert args["idempotency_key"]
+        return {"result": {"id": "art_012345abcdef", "sha256": "sha", "size_bytes": len(large)}}
 
     a._async_request = mock_request
     a._async_post = mock_post
@@ -557,15 +456,8 @@ def test_skill_proxy_stores_large_result_as_artifact(bus_client):
     assert len(text.encode("utf-8")) <= 1200
     assert payload["omitted"] is True
     assert payload["status"] == "artifact"
-    [ref] = payload["refs"]
-    assert ref["type"] == "artifact"
+    assert payload["refs"] == [{"type": "artifact", "id": "art_012345abcdef"}]
     assert "FAILED test_999" not in text
-
-    artifact = bus_client.get(f"/v1/artifacts/{ref['id']}").json()
-    assert artifact["kind"] == "tool_result"
-    assert artifact["producer"] == "developer-primary"
-    assert artifact["size_bytes"] == len(large.encode("utf-8"))
-
 
 def test_flow_proxy_stores_large_result_as_artifact(bus_client):
     a = BusMCPAdapter("http://testserver")
@@ -576,11 +468,14 @@ def test_flow_proxy_stores_large_result_as_artifact(bus_client):
         if path == "/v1/flow":
             assert body["args"] == {"path": "/tmp/spec.md"}
             return {"result": large}
-        if path == "/v1/artifacts":
-            assert json.loads(body["content"]) == large
-            response = bus_client.post(path, json=body)
-            assert response.status_code == 200
-            return response.json()
+        if path == "/v1/request":
+            assert body["agent_id"] == "store-primary"
+            assert body["operation"] == "artifact_create"
+            args = body["args"]
+            assert args["producer"] == "flow"
+            assert args["content_type"] == "application/json"
+            assert json.loads(args["content"]) == large
+            return {"result": {"id": "art_012345abcdef", "sha256": "sha", "size_bytes": len(args["content"])}}
         raise AssertionError(path)
 
     a._async_post = mock_post
@@ -594,7 +489,7 @@ def test_flow_proxy_stores_large_result_as_artifact(bus_client):
     assert not isinstance(result, tuple)
     assert len(text.encode("utf-8")) <= 1000
     assert payload["omitted"] is True
-    assert payload["refs"][0]["type"] == "artifact"
+    assert payload["refs"] == [{"type": "artifact", "id": "art_012345abcdef"}]
 
 
 @pytest.mark.parametrize("tool", ["researcher-primary.find_papers", "evaluate_spec"])
@@ -626,18 +521,20 @@ def test_proxy_bounds_raw_errors(adapter, tool):
     assert json.loads(wire) == {"error": "request_failed", "trace_id": "trace-abc"}
 
 
-def test_skill_proxy_surfaces_rejected_legacy_artifact_write(adapter, monkeypatch):
+def test_skill_proxy_surfaces_rejected_store_artifact_write(adapter, monkeypatch):
     result_body = '🌍\\"\\\n' * 1000
 
     async def mock_request(*args, **kwargs):
         return {"result": result_body}
 
     async def rejected(url, **kwargs):
-        assert url.endswith("/v1/artifacts")
-        # Even with an ID in the response, a rejected HTTP write is not a ref.
-        return httpx.Response(422, request=httpx.Request("POST", url), json={
-            "id": "art_012345abcdef", "detail": "secret rejection detail " * 2000,
-        })
+        assert url.endswith("/v1/request")
+        assert kwargs["json"]["operation"] == "artifact_create"
+        # Even with an ID in the response, a rejected write is not a ref.
+        return httpx.Response(200, json={"result": {
+            "id": "art_012345abcdef",
+            "error": {"code": "invalid", "message": "secret rejection detail " * 2000},
+        }})
 
     adapter._async_request = mock_request
     monkeypatch.setattr(adapter._async_http, "post", rejected)
@@ -648,7 +545,7 @@ def test_skill_proxy_surfaces_rejected_legacy_artifact_write(adapter, monkeypatc
     wire = _extract_text(result)
     payload = json.loads(wire)
     assert len(wire.encode("utf-8")) <= 150
-    assert payload["error"] == "artifact_storage_failed"
+    assert payload["error"] == "store_invalid"
     assert payload["truncated"] is True
     assert payload["excerpt"] and result_body.startswith(payload["excerpt"])
     assert "refs" not in payload and "secret rejection detail" not in wire
