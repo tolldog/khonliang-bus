@@ -143,11 +143,36 @@ The bus's `/v1/artifacts/*` HTTP routes still serve the same data
 as a fallback for the store agent's composite backend, but the
 `bus_artifact_*` MCP tools that fronted them were retired in
 khonliang-store Phase 4c — operators reach the canonical surface
-through `store-primary.*`. `bus_artifact_distill[_many]` remain
-on the bus until store grows an equivalent (Phase 5 territory).
+through `store-primary.*`. `bus_artifact_distill[_many]` remain compatibility
+aliases and forward to Store when the Store backend is enabled.
 
 Use artifacts instead of inlining raw pytest output, full command stdout/stderr,
 large diffs, large FR lists, or full file contents.
+
+### Artifact backend
+
+`artifacts.backend: bus` (default) keeps the legacy Bus artifact database.
+After importing historical artifacts with their original IDs, switch to
+`artifacts.backend: store` in the `create_app` config mapping (see
+[`config.example.yaml`](config.example.yaml)). For the CLI use
+`--artifact-backend store` or `KHONLIANG_BUS_ARTIFACT_BACKEND=store`. Enable
+this only with a reachable `store-primary` running the artifact authority
+skills, the matching MCP adapter release, and `khonliang-bus-lib` with
+`khonliang_bus.store_client` (bus-lib PR #26).
+
+Store mode writes MCP overflow and async results only to Store; legacy
+artifact HTTP reads, writes, and distillation also forward to Store. The
+legacy write fence still prevents local writes and does not block Store.
+There is no legacy database fallback. On a Store outage, MCP overflow
+returns a truncated inline preview marked `store_unavailable` or, for
+very small budgets, a compact typed error with no artifact ID.
+
+Store-backed async requests reserve an artifact before returning `accepted`.
+Poll `GET /v1/request/{artifact_id}` for IDs and delivery status only:
+`accepted` is pending, `ok` or `failed` means the result (including agent
+errors) was committed, and `result_delivery_failed` includes a typed
+`error_code` such as `store_unavailable`. A failed reservation is returned
+directly by `POST /v1/request` and the target skill is not dispatched.
 
 ### Operator-only Store migration
 

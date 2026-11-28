@@ -203,6 +203,14 @@ CREATE TABLE IF NOT EXISTS traces (
     PRIMARY KEY (trace_id, step)
 );
 
+-- Only the state of Store-backed async requests lives here, never the result.
+CREATE TABLE IF NOT EXISTS async_request_results (
+    artifact_id TEXT PRIMARY KEY,
+    trace_id    TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'accepted',
+    error_code  TEXT
+);
+
 -- Persistent: large outputs and durable evidence. Tool calls return artifact
 -- IDs and bounded excerpts instead of inlining raw logs/diffs/files.
 CREATE TABLE IF NOT EXISTS artifacts (
@@ -925,6 +933,36 @@ class BusDB:
                 (trace_id,),
             ).fetchall()
             return [_row_to_dict(r) for r in rows]
+
+    def create_async_request(self, artifact_id: str, trace_id: str) -> None:
+        with self.conn() as c:
+            c.execute(
+                "INSERT INTO async_request_results (artifact_id, trace_id) VALUES (?, ?)",
+                (artifact_id, trace_id),
+            )
+
+    def finish_async_request(self, artifact_id: str, status: str, error_code: str | None) -> None:
+        with self.conn() as c:
+            c.execute(
+                "UPDATE async_request_results SET status = ?, error_code = ? "
+                "WHERE artifact_id = ? AND status = 'accepted'",
+                (status, error_code, artifact_id),
+            )
+
+    def get_async_request(self, artifact_id: str) -> dict[str, Any] | None:
+        with self.conn() as c:
+            row = c.execute(
+                "SELECT artifact_id, trace_id, status, error_code FROM async_request_results "
+                "WHERE artifact_id = ?", (artifact_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def interrupt_async_requests(self) -> None:
+        with self.conn() as c:
+            c.execute(
+                "UPDATE async_request_results SET status = 'result_delivery_failed', "
+                "error_code = 'request_interrupted' WHERE status = 'accepted'"
+            )
 
 
     # -- gaps --

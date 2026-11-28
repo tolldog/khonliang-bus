@@ -243,6 +243,12 @@ def main():
         help="Disable writes to the legacy artifact store while preserving reads.",
     )
     parser.add_argument(
+        "--artifact-backend",
+        choices=("bus", "store"),
+        default=os.environ.get("KHONLIANG_BUS_ARTIFACT_BACKEND", "bus"),
+        help="Route artifact operations to the Bus database (default) or Store.",
+    )
+    parser.add_argument(
         "--uds",
         default=None,
         help=f"Unix domain socket path (default: {DEFAULT_SOCK_PATH}).",
@@ -324,7 +330,10 @@ def main():
         config={
             "bus_url": bus_url,
             "provenance_disclose_full": args.provenance_disclose_full,
-            "artifacts": {"write_fence": args.artifact_write_fence},
+            "artifacts": {
+                "backend": args.artifact_backend,
+                "write_fence": args.artifact_write_fence,
+            },
             # L0 fleet logging (empty string disables → agents spawn to DEVNULL).
             "agent_log_dir": log_dir or None,
             "agent_log_max_bytes": os.environ.get("KHONLIANG_BUS_LOG_MAX_BYTES", 50_000_000),
