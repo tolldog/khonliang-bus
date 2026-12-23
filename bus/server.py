@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -325,6 +326,13 @@ class BusServer:
         # use the same ``with`` syntax) and keeps the lock surface small
         # compared to flipping every lifecycle handler to ``async def``.
         self._processes_lock = threading.Lock()
+        # agent_id → pid of an agent process this bus did NOT spawn but found
+        # running at boot (a survivor of the previous bus instance: the systemd
+        # unit uses KillMode=process, so agents outlive a bus restart). Autostart
+        # adopts these instead of spawning a duplicate; supervise_once relaunches
+        # one if its pid dies, and stop/restart/uninstall signal it after
+        # verifying its argv (bug_khonliang-bus_34085dfe).
+        self._adopted: dict[str, int] = {}
         # agent_id → error message; populated by autostart_installed_agents()
         # on bus boot. Reset on each bus restart (runtime-only, not persisted).
         self._autostart_failures: dict[str, str] = {}
@@ -611,6 +619,7 @@ class BusServer:
                 logger.info("autostart: %s started (pid=%s)", agent_id, result.get("pid"))
             elif status == "already_running":
                 skipped.append(agent_id)
+                self._adopt_if_untracked(agent_id)
             else:
                 # ``start_agent`` returns ``{error: ...}`` on launch failure
                 # (subprocess.Popen exception) or ``{error: 'not installed'}``
@@ -687,6 +696,29 @@ class BusServer:
         backing_off: list[str] = []
         gave_up: dict[str, str] = {}
         would_restart: list[str] = []
+        # Adopted survivors of a previous bus instance: no Popen to poll, so
+        # watch the pid. When it dies, relaunch through start_agent (its row's
+        # pid is now dead, so the guard lets the spawn through); from then on
+        # the agent is an ordinary tracked child under the backoff logic below.
+        for agent_id, pid in list(self._adopted.items()):
+            if _pid_alive(pid):
+                alive.append(agent_id)
+                continue
+            self._adopted.pop(agent_id, None)
+            if agent_id in self._lazy_config:
+                continue
+            if not self._supervisor_restart_on_crash:
+                would_restart.append(agent_id)
+                continue
+            result = self.start_agent(agent_id)
+            if result.get("status") == "started":
+                restarted.append(agent_id)
+                logger.info("Supervisor: adopted %s (pid=%d) exited; relaunched (pid=%s)",
+                            agent_id, pid, result.get("pid"))
+            elif result.get("status") == "already_running":
+                alive.append(agent_id)
+            else:
+                lost[agent_id] = result.get("error", f"unexpected start_agent result: {result!r}")
         # Snapshot under the lock so the supervisor's view of the world doesn't
         # change underfoot while a threadpool-served lifecycle handler mutates
         # ``_processes``. Inspecting dead Popens and calling ``_start_process``
@@ -1197,6 +1229,7 @@ class BusServer:
 
     def uninstall_agent(self, agent_id: str) -> dict:
         self._stop_process(agent_id)
+        self._stop_untracked(agent_id)
         # Drop any recorded autostart/supervisor-give-up failure so an
         # uninstalled agent doesn't linger on the autostart_failed surface.
         self._autostart_failures.pop(agent_id, None)
@@ -1249,6 +1282,7 @@ class BusServer:
 
     def stop_agent(self, agent_id: str) -> dict:
         self._stop_process(agent_id)
+        self._stop_untracked(agent_id)
         # Explicit stop = intentionally down: clear any supervisor give-up record
         # so it doesn't linger as a synthetic autostart_failed outage. Do this in
         # stop_agent, NOT _stop_process — restart_agent must NOT clear it (a
@@ -1267,8 +1301,53 @@ class BusServer:
         # replacement registers, so a restart that fails to come up stays visible
         # on /v1/services instead of hiding the outage.
         self._stop_process(agent_id)
+        # An agent adopted from a previous bus instance isn't in _processes;
+        # without this the restart would spawn a second copy next to it.
+        self._stop_untracked(agent_id)
         self.db.deregister_agent(agent_id)
         return self.start_agent(agent_id)
+
+    def _adopt_if_untracked(self, agent_id: str) -> None:
+        """Record a running agent this bus didn't spawn (see ``_adopted``)."""
+        with self._processes_lock:
+            if agent_id in self._processes:
+                return
+        reg = self.db.get_registration(agent_id)
+        pid = int((reg or {}).get("pid") or 0)
+        if pid > 0 and _pid_alive(pid):
+            self._adopted[agent_id] = pid
+            logger.info("Adopted running agent %s (pid=%d) from a previous bus instance", agent_id, pid)
+
+    def _stop_untracked(self, agent_id: str) -> None:
+        """Terminate an agent process this bus did not spawn, if its registered
+        pid is alive AND its argv carries ``--id <agent_id>``.
+
+        A stored pid alone can't prove ownership (pid reuse after a reboot), so
+        the argv check is what makes signalling it safe. Covers agents that
+        survived a bus restart; a tracked child is handled by ``_stop_process``.
+        """
+        self._adopted.pop(agent_id, None)
+        with self._processes_lock:
+            if agent_id in self._processes:
+                return
+        reg = self.db.get_registration(agent_id)
+        pid = int((reg or {}).get("pid") or 0)
+        if pid <= 0 or not _pid_alive(pid) or not _pid_runs_agent(pid, agent_id):
+            return
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError) as e:
+            logger.warning("Could not stop untracked agent %s (pid=%d): %s", agent_id, pid, e)
+            return
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and _pid_alive(pid):
+            time.sleep(0.1)
+        if _pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        logger.info("Stopped untracked agent %s (pid=%d)", agent_id, pid)
 
     # -- lazy hot-load (fr_khonliang-bus_c81f7ab5) --
 
@@ -1317,7 +1396,7 @@ class BusServer:
         """
         if reg is None:
             return False
-        if self._derive_live_status(reg) == "dead":
+        if self._derive_live_status(reg) in ("dead", "disconnected"):
             return False
         pid = reg.get("pid")
         if pid and int(pid) > 0:
@@ -1361,7 +1440,10 @@ class BusServer:
         # with a dropped/absent registration is mid-startup, so relaunching would
         # duplicate it (codex). In that case, skip the spawn and just poll for it
         # to register.
-        if not self._lazy_process_alive(agent_id):
+        # A 'disconnected' row whose pid is still alive is a process that lost
+        # its socket (e.g. across a bus restart) and is reconnecting — spawning
+        # would duplicate it, so only poll for it to re-register.
+        if not self._lazy_process_alive(agent_id) and not self._registered_pid_alive(agent_id):
             # A stale (unreachable) registration would make start_agent's
             # pid-derived 'already_running' guard no-op without spawning — clear
             # it first so the launch actually happens.
@@ -1465,6 +1547,7 @@ class BusServer:
             )
             with self._processes_lock:
                 self._processes[agent_id] = proc
+            self._adopted.pop(agent_id, None)
             logger.info("Started agent %s (pid=%d)", agent_id, proc.pid)
             return {"id": agent_id, "pid": proc.pid, "status": "started"}
         except Exception as e:
@@ -2960,6 +3043,7 @@ class BusServer:
         await ws.accept()
         agent_id: str | None = None
         registered_type: str | None = None  # this socket's agent_type, set on register
+        explicit_deregister = False
 
         try:
             while True:
@@ -3105,6 +3189,7 @@ class BusServer:
                         ))
 
                 elif msg_type == "deregister":
+                    explicit_deregister = True
                     break
 
         except WebSocketDisconnect:
@@ -3112,7 +3197,13 @@ class BusServer:
         except Exception as e:
             logger.warning("Agent WebSocket error for %s: %s", agent_id, e)
         finally:
-            if agent_id:
+            # A newer socket may have re-registered this id (an agent
+            # reconnecting, or a second copy). Only the CURRENT connection owns
+            # the registration and the pending requests; a superseded socket
+            # closing must not deregister or cancel the live one's work.
+            if agent_id and self._agent_connections.get(agent_id) is not ws:
+                logger.info("Agent %s: superseded WebSocket closed; registration kept", agent_id)
+            elif agent_id:
                 self._agent_connections.pop(agent_id, None)
                 # Cancel only pending requests belonging to this agent
                 to_cancel = [
@@ -3124,9 +3215,25 @@ class BusServer:
                     fut = self._pending_responses.pop(cid, None)
                     if fut and not fut.done():
                         fut.set_result({"error": f"agent {agent_id} disconnected"})
-                self.db.deregister_agent(agent_id)
-                logger.info("Agent %s disconnected (%d pending requests cancelled)", agent_id, len(to_cancel))
-                await self._publish_event("bus.registry_changed", {"agent_id": agent_id, "action": "deregistered"})
+                # Keep the row (as 'disconnected', so routing skips it) while
+                # the agent's process is alive: the socket also drops when the
+                # BUS shuts down, and deleting the row then made the next boot's
+                # autostart spawn a second copy of every surviving agent
+                # (bug_khonliang-bus_34085dfe). The agent re-registers on
+                # reconnect; if its process dies, liveness marks the row dead.
+                if explicit_deregister or not self._registered_pid_alive(agent_id):
+                    self.db.deregister_agent(agent_id)
+                    action = "deregistered"
+                else:
+                    self.db.set_agent_status(agent_id, "disconnected")
+                    action = "disconnected"
+                logger.info("Agent %s disconnected (%d pending requests cancelled; %s)", agent_id, len(to_cancel), action)
+                await self._publish_event("bus.registry_changed", {"agent_id": agent_id, "action": action})
+
+    def _registered_pid_alive(self, agent_id: str) -> bool:
+        reg = self.db.get_registration(agent_id)
+        pid = int((reg or {}).get("pid") or 0)
+        return pid > 0 and _pid_alive(pid)
 
     async def send_request_to_agent_ws(
         self,
@@ -3353,6 +3460,32 @@ def _maybe_redact_provenance(payload: dict, redact: bool) -> dict:
         _redact_field(install, "args")
 
     return payload
+
+
+def _pid_argv(pid: int) -> list[str] | None:
+    """argv of a running process, or None when it can't be read."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+        return [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+    except FileNotFoundError:
+        pass  # no procfs (macOS) or the process is gone
+    except OSError:
+        return None
+    try:
+        out = subprocess.run(
+            ["ps", "-ww", "-o", "command=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.split() if out.returncode == 0 and out.stdout.strip() else None
+
+
+def _pid_runs_agent(pid: int, agent_id: str) -> bool:
+    """Whether ``pid`` is an agent launched with ``--id <agent_id>``."""
+    argv = _pid_argv(pid)
+    return bool(argv) and any(a == "--id" and b == agent_id for a, b in zip(argv, argv[1:]))
 
 
 def _pid_alive(pid: int) -> bool:

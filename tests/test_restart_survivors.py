@@ -1,0 +1,159 @@
+"""Agents that survive a bus restart must not be duplicated (bug_khonliang-bus_34085dfe).
+
+The bus unit uses KillMode=process, so agent processes outlive a bus restart.
+Their WebSockets drop when the old bus shuts down; the next bus must adopt
+them instead of autostarting a second copy, and must be able to stop or
+restart them even though it didn't spawn them.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from bus.db import BusDB
+from bus.server import BusServer, _pid_alive, create_app
+
+SLEEPER = [sys.executable, "-c", "import time; time.sleep(60)"]
+
+
+@pytest.fixture
+def procs():
+    started: list[subprocess.Popen] = []
+
+    def spawn(*extra: str) -> subprocess.Popen:
+        p = subprocess.Popen([*SLEEPER, *extra])
+        started.append(p)
+        return p
+
+    yield spawn
+    for p in started:
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+
+
+def _install(db: BusDB, agent_id: str) -> None:
+    db.install_agent(
+        agent_id=agent_id, agent_type="test",
+        command=sys.executable, args=["-c", "import time; time.sleep(60)"],
+        cwd="/tmp", config="/tmp/cfg.yaml",
+    )
+
+
+def _register(db: BusDB, agent_id: str, pid: int) -> None:
+    db.register_agent(
+        agent_id=agent_id, agent_type="test", callback_url="ws://connected",
+        pid=pid, version="", skills=[], collaborations=[],
+    )
+
+
+def _wait_dead(pid: int, timeout: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_ws_drop_keeps_live_agent_and_next_boot_adopts_it(tmp_path, procs):
+    """The old bus's shutdown drops the socket; the row must survive so the new
+    bus's autostart skips (adopts) the still-running agent instead of spawning."""
+    survivor = procs("--id", "a1")
+    app = create_app(db_path=str(tmp_path / "bus.db"))
+    with TestClient(app) as client:
+        with client.websocket_connect("/v1/agent") as ws:
+            ws.send_json({"type": "register", "id": "a1", "pid": survivor.pid, "skills": []})
+            ws.receive_json()
+        reg = {s["id"]: s for s in client.get("/v1/services").json()}["a1"]
+        assert reg["status"] == "disconnected"
+
+    db = BusDB(str(tmp_path / "bus.db"))
+    _install(db, "a1")
+    bus = BusServer(db)
+    bus.reconcile_on_boot()
+    result = bus.autostart_installed_agents()
+    try:
+        assert result["started"] == [] and result["skipped"] == ["a1"]
+        assert bus._adopted == {"a1": survivor.pid}
+        assert "a1" not in bus._processes
+    finally:
+        bus._stop_process("a1")
+
+
+def test_explicit_deregister_removes_row_even_with_live_pid(tmp_path, procs):
+    p = procs()
+    client = TestClient(create_app(db_path=str(tmp_path / "bus.db")))
+    with client.websocket_connect("/v1/agent") as ws:
+        ws.send_json({"type": "register", "id": "a1", "pid": p.pid, "skills": []})
+        ws.receive_json()
+        ws.send_json({"type": "deregister"})
+    assert client.get("/v1/services").json() == []
+
+
+def test_superseded_socket_close_keeps_newer_registration(tmp_path):
+    """An old copy's socket closing must not deregister the copy that took over."""
+    client = TestClient(create_app(db_path=str(tmp_path / "bus.db")))
+    with client.websocket_connect("/v1/agent") as new:
+        with client.websocket_connect("/v1/agent") as old:
+            old.send_json({"type": "register", "id": "a1", "skills": []})
+            old.receive_json()
+            new.send_json({"type": "register", "id": "a1", "skills": []})
+            new.receive_json()
+        services = client.get("/v1/services").json()
+        assert [s["id"] for s in services] == ["a1"]
+        assert services[0]["status"] == "healthy"
+        new.send_json({"type": "heartbeat"})
+        assert new.receive_json()["type"] == "pong"
+
+
+def test_restart_stops_adopted_agent_before_spawning(tmp_path, procs):
+    survivor = procs("--id", "a1")
+    db = BusDB(str(tmp_path / "bus.db"))
+    _install(db, "a1")
+    _register(db, "a1", survivor.pid)
+    bus = BusServer(db)
+    bus.autostart_installed_agents()
+    assert bus._adopted == {"a1": survivor.pid}
+    try:
+        result = bus.restart_agent("a1")
+        assert result["status"] == "started" and result["pid"] != survivor.pid
+        assert survivor.wait(timeout=10) is not None
+        assert bus._adopted == {}
+    finally:
+        bus._stop_process("a1")
+
+
+def test_stop_refuses_pid_without_matching_agent_argv(tmp_path, procs):
+    """A stored pid alone (reboot / pid reuse) must never be signalled."""
+    unrelated = procs("--id", "someone-else")
+    db = BusDB(str(tmp_path / "bus.db"))
+    _install(db, "a1")
+    _register(db, "a1", unrelated.pid)
+    bus = BusServer(db)
+    assert bus.stop_agent("a1")["status"] == "stopped"
+    time.sleep(0.3)
+    assert unrelated.poll() is None
+
+
+def test_supervisor_relaunches_adopted_agent_when_it_dies(tmp_path, procs):
+    survivor = procs("--id", "a1")
+    db = BusDB(str(tmp_path / "bus.db"))
+    _install(db, "a1")
+    _register(db, "a1", survivor.pid)
+    bus = BusServer(db)
+    bus.autostart_installed_agents()
+    survivor.kill()
+    survivor.wait()
+    assert _wait_dead(survivor.pid)
+    try:
+        result = bus.supervise_once()
+        assert result["restarted"] == ["a1"]
+        assert "a1" in bus._processes and bus._adopted == {}
+    finally:
+        bus._stop_process("a1")
