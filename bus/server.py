@@ -1474,8 +1474,11 @@ class BusServer:
         # registration. A WS agent registers with pid=0, which _derive_live_status
         # can't mark 'dead', so leaving the row would black-hole later agent_id
         # calls onto a dead callback until the heartbeat ages out. Deregister for
-        # a clean slate so the next call relaunches (AC#3).
+        # a clean slate so the next call relaunches (AC#3). A survivor of a
+        # previous bus that never reconnected is untracked: stop it too, or the
+        # next cold call would spawn a second copy beside it.
         self._stop_process(agent_id)
+        self._stop_untracked(agent_id)
         self.db.deregister_agent(agent_id)
         return {
             "error": (
@@ -1884,6 +1887,14 @@ class BusServer:
 
         # Fall back to HTTP callback
         callback_url = reg["callback_url"]
+        if callback_url.startswith("ws://"):
+            # A WebSocket agent with no live socket (e.g. 'disconnected' while it
+            # reconnects after a bus restart) has no HTTP endpoint; fail fast
+            # instead of retrying a POST to the ws:// placeholder.
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            error = f"agent {agent_id} is not connected"
+            self.db.finish_trace_step(trace_id, step=1, status="failed", duration_ms=duration_ms, error=error)
+            return {"error": error, "trace_id": trace_id}
         payload = {
             "operation": req.operation,
             "args": req.args,
