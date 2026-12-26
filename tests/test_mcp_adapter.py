@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from bus.mcp_adapter import BusMCPAdapter
 from bus.server import create_app
+from tests.conftest import TEST_BUS_TOKEN
 
 
 @pytest.fixture
@@ -664,7 +665,9 @@ def _stub_async_post(adapter, response: dict) -> list[tuple[str, dict]]:
     """Replace adapter._async_post with a stub; returns a call-log list."""
     calls: list[tuple[str, dict]] = []
 
-    async def _stub(path: str, body: dict, http_timeout: float | None = None) -> dict:
+    async def _stub(
+        path: str, body: dict, http_timeout: float | None = None, headers: dict | None = None
+    ) -> dict:
         calls.append((path, body))
         return response
 
@@ -726,6 +729,80 @@ def test_bus_restart_agent(adapter):
     text = _extract_text(result)
     assert text.strip() == "dev-researcher: restart started pid=9999"
     assert calls == [("/v1/install/dev-researcher/restart", {})]
+
+
+# bug_khonliang-bus_bd5d7d30: the lifecycle tools over real HTTP against a bus
+# that requires its token.
+
+def _token_bus_adapter(tmp_path, bus_token: str | None) -> BusMCPAdapter:
+    app = create_app(db_path=str(tmp_path / "token-bus.db"), bus_token=TEST_BUS_TOKEN)
+    a = BusMCPAdapter("http://testserver", bus_token=bus_token)
+    _wire_http(a, TestClient(app))
+    return a
+
+
+@pytest.mark.parametrize("tool,op", [
+    ("bus_start_agent", "start"),
+    ("bus_stop_agent", "stop"),
+    ("bus_restart_agent", "restart"),
+])
+def test_lifecycle_tools_without_token_report_401(tmp_path, tool, op):
+    mcp = _token_bus_adapter(tmp_path, None).build()
+    text = _extract_text(asyncio.run(mcp.call_tool(tool, {"agent_id": "ghost"})))
+    assert text.strip() == f"error[{op}]: bus token required (Authorization: Bearer <token>)"
+
+
+def test_lifecycle_tools_with_token_reach_bus(tmp_path):
+    mcp = _token_bus_adapter(tmp_path, TEST_BUS_TOKEN).build()
+    text = _extract_text(asyncio.run(mcp.call_tool("bus_start_agent", {"agent_id": "ghost"})))
+    assert text.strip() == "ghost: start not installed"
+
+
+def test_bus_token_sent_only_on_lifecycle_requests():
+    seen: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, request.headers.get("authorization")))
+        if request.url.path.startswith("/v1/install/"):
+            return httpx.Response(200, json={"id": "ghost", "status": "stopped"})
+        return httpx.Response(200, json=[])
+
+    a = BusMCPAdapter("http://testserver", bus_token=TEST_BUS_TOKEN)
+    _async_clients_to_close.append(a._async_http)
+    a._async_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    _async_clients_to_close.append(a._async_http)
+    mcp = a.build()
+    text = _extract_text(asyncio.run(mcp.call_tool("bus_stop_agent", {"agent_id": "ghost"})))
+    assert text.strip() == "ghost: stop stopped"
+    assert seen[0] == ("/v1/install/ghost/stop", f"Bearer {TEST_BUS_TOKEN}")
+    others = seen[1:]
+    assert others, "refresh after stop should hit other bus routes"
+    assert all(auth is None for _, auth in others)
+
+
+def test_adapter_ignores_ambient_proxy(monkeypatch):
+    """The bus token must never be handed to an HTTP(S)_PROXY."""
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("NO_PROXY", "")
+    a = BusMCPAdapter("http://127.0.0.1:8788", bus_token=TEST_BUS_TOKEN)
+    try:
+        assert not a._async_http._mounts and not a._http._mounts
+    finally:
+        a._http.close()
+        _async_clients_to_close.append(a._async_http)
+
+
+@pytest.mark.parametrize("addr,local", [
+    ("unix:///tmp/bus.sock", True),
+    ("http://localhost:8788", True),
+    ("http://127.0.0.1:8788", True),
+    ("http://[::1]:8788", True),
+    ("http://tolltop.example:8788", False),
+    ("http://100.64.0.7:8788", False),
+])
+def test_default_token_only_for_local_bus(addr, local):
+    from bus.mcp_adapter import _is_local_bus
+    assert _is_local_bus(addr) is local
 
 
 def test_bus_lifecycle_transport_error(adapter):

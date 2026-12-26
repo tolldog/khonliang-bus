@@ -119,6 +119,45 @@ Common MCP tools:
 Skill tools are generated dynamically from agent registrations. Tool names are
 namespaced by agent id, for example `developer-primary_next_work_unit`.
 
+### Lifecycle route authentication
+
+`POST /v1/install`, `DELETE /v1/install/{id}` and
+`POST /v1/install/{id}/{start,stop,restart}` set and run the command the bus
+launches as its own user, so they require `Authorization: Bearer <token>` on
+every listener (TCP and UDS). Without it they return `401`. `GET /v1/install`
+and all other routes are unchanged.
+
+The token lives in a file readable only by the bus's service user:
+
+1. `python -m bus --token-file <path>`, else
+2. `KHONLIANG_BUS_TOKEN_FILE`, else
+3. `~/.khonliang/bus.token` (next to `bus.sock`).
+
+On first start the bus creates the file with mode `0600` and a random token.
+It refuses to start if the file is a symlink or other non-regular file, empty,
+not a single printable-ASCII token, owned by another user, or readable by
+group/other. Its parent directories must be writable only by the service user
+or root. To rotate, replace the file (mode `0600`), update any copies, and
+restart the bus and every client that holds the token (MCP adapters read it
+once at startup).
+
+Clients that may manage agents read the same file, with the same resolution
+order, and send the header. Run them as the service user (or give them a
+`0600` copy through `KHONLIANG_BUS_TOKEN_FILE`):
+
+- `python -m bus.mcp_adapter --token-file <path>` (or the env var). The
+  default path is used only when the bus is local (`unix://` or a loopback
+  host). The adapter sends the token on the lifecycle requests only. Without
+  a token it starts normally and `bus_start_agent` / `bus_stop_agent` /
+  `bus_restart_agent` return the bus's 401 message.
+- `khonliang-deploy` (install, start, restart) and bus-lib `BaseAgent`
+  `install` / `uninstall` get `401` until their counterpart changes send the
+  header. Upgrade order: ship those clients first (an extra header is ignored
+  by an older bus), then this bus.
+
+The token is a bearer secret sent in clear over plain HTTP. Keep remote TCP
+access on a private, encrypted network.
+
 ## Artifacts
 
 Artifacts are the context firewall for large outputs. Agents should store raw

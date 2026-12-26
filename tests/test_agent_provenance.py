@@ -21,6 +21,7 @@ import sqlite3
 import pytest
 
 from bus.db import BusDB
+from tests.conftest import BUS_AUTH, TEST_BUS_TOKEN
 
 
 # ---------------------------------------------------------------------------
@@ -446,8 +447,8 @@ def test_rest_endpoint_redacts_by_default(tmp_path):
     from fastapi.testclient import TestClient
 
     # No provenance_disclose_full in config → defaults to redacted.
-    app = create_app(db_path=str(tmp_path / "default.db"))
-    c = TestClient(app)
+    app = create_app(db_path=str(tmp_path / "default.db"), bus_token=TEST_BUS_TOKEN)
+    c = TestClient(app, headers=BUS_AUTH)
     _register_canonical_via_http(c)
 
     body = c.get("/v1/agent/x-primary/provenance").json()
@@ -471,8 +472,9 @@ def test_rest_endpoint_discloses_full_when_opted_in(tmp_path):
     app = create_app(
         db_path=str(tmp_path / "disclose.db"),
         config={"provenance_disclose_full": True},
+        bus_token=TEST_BUS_TOKEN,
     )
-    c = TestClient(app)
+    c = TestClient(app, headers=BUS_AUTH)
     _register_canonical_via_http(c)
 
     body = c.get("/v1/agent/x-primary/provenance").json()
@@ -601,8 +603,8 @@ def test_rest_none_path_redacts_canonical_install(tmp_path):
     from bus.server import create_app
     from fastapi.testclient import TestClient
 
-    app = create_app(db_path=str(tmp_path / "none-redact.db"))
-    c = TestClient(app)
+    app = create_app(db_path=str(tmp_path / "none-redact.db"), bus_token=TEST_BUS_TOKEN)
+    c = TestClient(app, headers=BUS_AUTH)
     c.post("/v1/install", json={
         "agent_type": "x", "id": "x-primary",
         "command": "/opt/x/python", "args": ["-m", "x"],
