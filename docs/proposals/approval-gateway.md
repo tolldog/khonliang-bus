@@ -282,8 +282,9 @@ definition. Instead:
   on **operator-installed** units only, with mode `replace`. The broker never
   calls `StartTransientUnit` or sets unit properties, and callers pass no job
   settings.
-- **One-shot requests**: the gateway hands the broker a claimed request: id,
-  `approval_digest`, typed args. The broker stores it in its own root-owned
+- **One-shot requests**: the gateway hands the broker an approved but
+  **unclaimed** request: id, `approval_digest`, typed args. The claim happens
+  at the start boundary (below). The broker stores it in its own root-owned
   queue and atomically consumes it (rename to `consumed/` before starting the
   job). A request id runs at most once, even if the gateway crashes and
   retries. Replay is idempotent: asking for a consumed id returns its stored
@@ -310,7 +311,10 @@ definition. Instead:
   unreachable, the request waits. If it expires while waiting, it is dropped
   as `not_started`. A failed check drops it with the matching state
   (`expired`, `stale`, …). The claim in §8 is therefore taken at the start
-  boundary, not at enqueue.
+  boundary, not at enqueue. If the claim committed but the acknowledgement was
+  lost, the broker never retries the start on its own. Recovery reports
+  `not_started` only with proof that the job never started, and
+  `outcome_unknown` otherwise.
 - **Cancellation** cancels the request, not the service. A queued request is
   dropped and its result is `not_started`. A per-request job unit is stopped.
   A lifecycle job is cancelled with `CancelJob`, and the managed service is
