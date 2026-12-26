@@ -19,6 +19,7 @@ from pathlib import Path
 
 import uvicorn
 
+from bus.auth import TOKEN_FILE_ENV, load_or_create_server_token, resolve_token_path
 from bus.server import create_app
 
 logger = logging.getLogger("bus")
@@ -275,6 +276,17 @@ def main():
             "reachable from untrusted networks."
         ),
     )
+    # bug_khonliang-bus_bd5d7d30: the agent lifecycle routes require this token.
+    parser.add_argument(
+        "--token-file",
+        default=None,
+        help=(
+            "Bus token file for the agent lifecycle routes (install, uninstall, "
+            f"start, stop, restart). Default: env {TOKEN_FILE_ENV}, then "
+            "~/.khonliang/bus.token. Created with mode 0600 on first start; "
+            "the bus refuses to start if it is readable by group/other."
+        ),
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -314,6 +326,15 @@ def main():
 
     bus_url = _resolve_self_url(tcp, uds_path)
 
+    token_path = resolve_token_path(args.token_file)
+    if token_path is None:
+        raise SystemExit(f"bus: no home directory; pass --token-file or set {TOKEN_FILE_ENV}")
+    try:
+        bus_token = load_or_create_server_token(token_path)
+    except OSError as e:
+        raise SystemExit(f"bus: cannot prepare token file {token_path}: {e}")
+    logger.info("bus: lifecycle routes require the token in %s", token_path)
+
     app = create_app(
         db_path=args.db,
         config={
@@ -323,6 +344,7 @@ def main():
             "agent_log_dir": log_dir or None,
             "agent_log_max_bytes": os.environ.get("KHONLIANG_BUS_LOG_MAX_BYTES", 50_000_000),
         },
+        bus_token=bus_token,
     )
     asyncio.run(_serve(app, tcp, uds_path))
 

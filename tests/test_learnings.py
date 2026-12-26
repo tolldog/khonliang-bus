@@ -12,11 +12,15 @@ from fastapi.testclient import TestClient
 
 from bus.db import BusDB
 from bus.server import BusServer, create_app
+from tests.conftest import BUS_AUTH, TEST_BUS_TOKEN
 
 
 @pytest.fixture
 def client(tmp_path):
-    return TestClient(create_app(db_path=str(tmp_path / "test.db")))
+    return TestClient(
+        create_app(db_path=str(tmp_path / "test.db"), bus_token=TEST_BUS_TOKEN),
+        headers=BUS_AUTH,
+    )
 
 
 # ---------------------------------------------------------------------------

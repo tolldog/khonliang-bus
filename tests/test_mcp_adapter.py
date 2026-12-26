@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from bus.mcp_adapter import BusMCPAdapter
 from bus.server import create_app
+from tests.conftest import TEST_BUS_TOKEN
 
 
 @pytest.fixture
@@ -83,6 +84,7 @@ def _wire_http(a: BusMCPAdapter, bus_client: TestClient) -> None:
         transport=httpx.ASGITransport(app=bus_client.app),
         base_url="http://testserver",
         timeout=httpx.Timeout(a.default_timeout_s),  # match production config
+        headers=a._async_http.headers,  # keep the adapter's bus-token header
     )
     _async_clients_to_close.append(a._async_http)
 
@@ -726,6 +728,33 @@ def test_bus_restart_agent(adapter):
     text = _extract_text(result)
     assert text.strip() == "dev-researcher: restart started pid=9999"
     assert calls == [("/v1/install/dev-researcher/restart", {})]
+
+
+# bug_khonliang-bus_bd5d7d30: the lifecycle tools over real HTTP against a bus
+# that requires its token.
+
+def _token_bus_adapter(tmp_path, bus_token: str | None) -> BusMCPAdapter:
+    app = create_app(db_path=str(tmp_path / "token-bus.db"), bus_token=TEST_BUS_TOKEN)
+    a = BusMCPAdapter("http://testserver", bus_token=bus_token)
+    _wire_http(a, TestClient(app))
+    return a
+
+
+@pytest.mark.parametrize("tool,op", [
+    ("bus_start_agent", "start"),
+    ("bus_stop_agent", "stop"),
+    ("bus_restart_agent", "restart"),
+])
+def test_lifecycle_tools_without_token_report_401(tmp_path, tool, op):
+    mcp = _token_bus_adapter(tmp_path, None).build()
+    text = _extract_text(asyncio.run(mcp.call_tool(tool, {"agent_id": "ghost"})))
+    assert text.strip() == f"error[{op}]: bus token required (Authorization: Bearer <token>)"
+
+
+def test_lifecycle_tools_with_token_reach_bus(tmp_path):
+    mcp = _token_bus_adapter(tmp_path, TEST_BUS_TOKEN).build()
+    text = _extract_text(asyncio.run(mcp.call_tool("bus_start_agent", {"agent_id": "ghost"})))
+    assert text.strip() == "ghost: start not installed"
 
 
 def test_bus_lifecycle_transport_error(adapter):

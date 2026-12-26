@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import secrets
+
 import pytest
 from fastapi.testclient import TestClient
 
 from bus.db import BusDB
 from bus.server import BusServer, create_app
+
+# Per-run throwaway bus token for the lifecycle routes (bus/auth.py).
+TEST_BUS_TOKEN = secrets.token_urlsafe(16)
+BUS_AUTH = {"Authorization": f"Bearer {TEST_BUS_TOKEN}"}
 
 
 @pytest.fixture
@@ -21,8 +27,8 @@ def bus(db):
 
 @pytest.fixture
 def client(tmp_path):
-    app = create_app(db_path=str(tmp_path / "test-bus.db"))
-    return TestClient(app)
+    app = create_app(db_path=str(tmp_path / "test-bus.db"), bus_token=TEST_BUS_TOKEN)
+    return TestClient(app, headers=BUS_AUTH)
 
 
 def install_test_agent(client: TestClient, agent_id: str = "test-agent") -> dict:

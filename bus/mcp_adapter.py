@@ -109,6 +109,7 @@ MCP_TOOL_NAME_PREFIX: str = _mcp_tool_prefix(DEFAULT_MCP_SERVER_KEY)
 # Discovery moved to the dependency-free bus.discovery (fr_khonliang-bus_70862caa
 # PR 2) so non-MCP clients (the log agent) can import it without dragging in the
 # optional ``mcp`` package. Re-exported here for existing callers.
+from bus.auth import TOKEN_FILE_ENV, read_client_token
 from bus.discovery import BUS_SOCK_PATH, _socket_live, discover_bus  # noqa: F401
 
 
@@ -156,6 +157,7 @@ class BusMCPAdapter:
         bus_url: str,
         default_timeout_s: float | None = None,
         mcp_server_key: str | None = None,
+        bus_token: str | None = None,
     ):
         # A ``unix://<path>`` target routes over a Unix domain socket
         # (docs/bus-transport-contract.md, fr_khonliang-bus_aa5b25cf): httpx needs
@@ -192,16 +194,23 @@ class BusMCPAdapter:
         # default, so slow skills can run to completion while short calls
         # still return quickly.
         _timeout = httpx.Timeout(self.default_timeout_s)
+        # The bus token authorizes the lifecycle tools (bus_start/stop/
+        # restart_agent); without it they report the bus's 401.
+        _headers = {"Authorization": f"Bearer {bus_token}"} if bus_token else None
         if self._uds_path is not None:
             self._http = httpx.Client(
-                transport=httpx.HTTPTransport(uds=self._uds_path), timeout=_timeout
+                transport=httpx.HTTPTransport(uds=self._uds_path),
+                timeout=_timeout,
+                headers=_headers,
             )
             self._async_http = httpx.AsyncClient(
-                transport=httpx.AsyncHTTPTransport(uds=self._uds_path), timeout=_timeout
+                transport=httpx.AsyncHTTPTransport(uds=self._uds_path),
+                timeout=_timeout,
+                headers=_headers,
             )
         else:
-            self._http = httpx.Client(timeout=_timeout)
-            self._async_http = httpx.AsyncClient(timeout=_timeout)
+            self._http = httpx.Client(timeout=_timeout, headers=_headers)
+            self._async_http = httpx.AsyncClient(timeout=_timeout, headers=_headers)
         self._closed = False
         self.mcp = FastMCP("khonliang-bus")
         self._registered_tools: set[str] = set()
@@ -292,6 +301,9 @@ class BusMCPAdapter:
             # Transport error: _async_post returned {"error": ...} without id
             if "id" not in result and "error" in result:
                 return f"error[{op}]: {result['error']}"
+            # HTTP error from the bus (e.g. 401 without the bus token)
+            if "id" not in result and "detail" in result:
+                return f"error[{op}]: {result['detail']}"
 
             err = result.get("error")
             if err == "not installed":
@@ -1975,6 +1987,15 @@ def main():
             "register the server under a different (especially longer) key."
         ),
     )
+    parser.add_argument(
+        "--token-file",
+        default=None,
+        help=(
+            "Bus token file; required only for bus_start_agent / "
+            f"bus_stop_agent / bus_restart_agent. Default: env {TOKEN_FILE_ENV}, "
+            "then ~/.khonliang/bus.token if present."
+        ),
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -1987,11 +2008,16 @@ def main():
         default_timeout = _resolve_default_timeout(args.default_timeout)
     except ValueError as exc:
         parser.error(str(exc))
+    try:
+        bus_token = read_client_token(args.token_file)
+    except OSError as exc:
+        parser.error(f"cannot read bus token file: {exc}")
     bus_addr = discover_bus(args.bus)
     adapter = BusMCPAdapter(
         bus_addr,
         default_timeout_s=default_timeout,
         mcp_server_key=args.mcp_server_key,
+        bus_token=bus_token,
     )
     mcp = adapter.build()
 

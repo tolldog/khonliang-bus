@@ -28,11 +28,12 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from bus.artifacts import ArtifactStore, view_response
+from bus.auth import bearer_matches
 from bus.db import BusDB
 from bus.flows import FlowEngine
 from bus.orchestrator import Orchestrator
@@ -3582,7 +3583,18 @@ def _summarize_diagnose_enrichment(payload: dict[str, Any] | None) -> str | None
 # ---------------------------------------------------------------------------
 
 
-def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = None) -> FastAPI:
+def create_app(
+    db_path: str = "data/bus.db",
+    config: dict[str, Any] | None = None,
+    *,
+    bus_token: str | None = None,
+) -> FastAPI:
+    """Build the bus app.
+
+    ``bus_token`` gates the agent lifecycle routes (see ``bus/auth.py``).
+    Without it those routes answer 503: they never run unauthenticated.
+    Kept out of ``config`` so the secret never sits in ``BusServer.config``.
+    """
     db = BusDB(db_path)
     bus = BusServer(db, config)
 
@@ -3663,12 +3675,33 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
         return result
 
     # -- agent lifecycle --
+    #
+    # install sets the command the bus later runs as its own user, and
+    # start/stop/restart act on any installed agent, so every mutating
+    # lifecycle route requires the bus token (bug_khonliang-bus_bd5d7d30) on
+    # TCP and UDS alike. GET /v1/install stays open: deploy polls it as a
+    # readiness probe.
 
-    @app.post("/v1/install")
+    def require_bus_token(authorization: str | None = Header(default=None)) -> None:
+        if bus_token is None:
+            raise HTTPException(
+                status_code=503,
+                detail="lifecycle routes disabled: bus started without a token",
+            )
+        if not bearer_matches(authorization, bus_token):
+            raise HTTPException(
+                status_code=401,
+                detail="bus token required (Authorization: Bearer <token>)",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    lifecycle_auth = [Depends(require_bus_token)]
+
+    @app.post("/v1/install", dependencies=lifecycle_auth)
     def install(req: InstallRequest):
         return bus.install_agent(req)
 
-    @app.delete("/v1/install/{agent_id}")
+    @app.delete("/v1/install/{agent_id}", dependencies=lifecycle_auth)
     def uninstall(agent_id: str):
         return bus.uninstall_agent(agent_id)
 
@@ -3676,15 +3709,15 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
     def list_installed():
         return bus.db.get_installed_agents()
 
-    @app.post("/v1/install/{agent_id}/start")
+    @app.post("/v1/install/{agent_id}/start", dependencies=lifecycle_auth)
     def start(agent_id: str):
         return bus.start_agent(agent_id)
 
-    @app.post("/v1/install/{agent_id}/stop")
+    @app.post("/v1/install/{agent_id}/stop", dependencies=lifecycle_auth)
     def stop(agent_id: str):
         return bus.stop_agent(agent_id)
 
-    @app.post("/v1/install/{agent_id}/restart")
+    @app.post("/v1/install/{agent_id}/restart", dependencies=lifecycle_auth)
     def restart(agent_id: str):
         return bus.restart_agent(agent_id)
 
@@ -4522,12 +4555,10 @@ def create_app(db_path: str = "data/bus.db", config: dict[str, Any] | None = Non
             })
         return _unwrap_log_result(result)
 
-    # Trust model: these routes are unauthenticated like every other bus HTTP
-    # route (register / install / feedback). The network boundary is the trust
-    # boundary — and POST /v1/install is already an unauthenticated RCE surface
-    # (it Popen()s a command), which strictly dominates poisoning a learning, so
-    # gating learnings alone would be theater. Bus-wide auth is a separate
-    # cross-cutting concern. The WS save_learning path DOES bind identity because
+    # Trust model: these routes are unauthenticated like most bus HTTP routes
+    # (register / feedback); only the agent lifecycle routes require the bus
+    # token. The network boundary is the trust boundary for the rest. Bus-wide
+    # auth is a separate cross-cutting concern. The WS save_learning path DOES bind identity because
     # that's an in-fleet agent-vs-agent boundary (one agent must not spoof
     # another's learnings); the HTTP path is the operator's local control surface.
     @app.post("/v1/learnings")
