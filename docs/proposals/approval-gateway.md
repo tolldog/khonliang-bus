@@ -300,6 +300,17 @@ definition. Instead:
   root-owned state, so conflicting requests stay serialized across gateway
   restarts. The gateway's per-target lock (§6.4) covers only gateway-local
   writes.
+- **Authorization at the start boundary**: a queued request is not yet
+  authorized to run. When it reaches the head of its queue, the broker calls
+  `authorize_start(request_id)` on the gateway. The gateway re-runs the §4
+  dispatch checks (expiry, `policy_version`, resolved targets, intentional
+  stop gate) and has the audit writer commit the `approved | auto_approved →
+  executing` claim. Only then does it acknowledge, and the broker starts the
+  job only after that acknowledgement. If the gateway or the audit writer is
+  unreachable, the request waits. If it expires while waiting, it is dropped
+  as `not_started`. A failed check drops it with the matching state
+  (`expired`, `stale`, …). The claim in §8 is therefore taken at the start
+  boundary, not at enqueue.
 - **Cancellation** cancels the request, not the service. A queued request is
   dropped and its result is `not_started`. A per-request job unit is stopped.
   A lifecycle job is cancelled with `CancelJob`, and the managed service is
@@ -364,11 +375,15 @@ The supervisor keeps the **decisions** and gives up **dispatch**. Boot
 autostart, crash restart, lazy launch, idle stop and failed-cold-start cleanup
 are requests to the gateway (`supervisor_start`, `supervisor_restart`,
 `lazy_start`, `supervisor_stop`), which are preauthorized, audited and
-dispatched through the broker. The supervisor's reconciliation reads systemd
-unit state and does not dispatch anything itself. A stop requested through an
-approved `agent_restart op=stop` is recorded as an **intentional stop**, and
-the gateway refuses `supervisor_restart` for that agent until a later approved
-start.
+dispatched through the broker. They are audited as `auto_approved`
+`agent_restart` proposals with actor `policy:supervisor` or
+`policy:lazy-launch`. The supervisor's reconciliation reads systemd unit state
+and does not dispatch anything itself. A stop requested through an approved
+`agent_restart op=stop` is recorded durably as an **intentional stop**. While
+it is set, the gateway refuses every automatic start for that agent
+(`supervisor_start` at boot, `supervisor_restart` after a crash, and
+`lazy_start`), including requests already queued, through the
+`authorize_start` check. A later approved `start` clears it.
 
 This is a separate bus change, tracked as `bug_khonliang-bus_bd5d7d30` so it
 can land first.
@@ -384,13 +399,10 @@ unit the operator has already installed, so they are **preauthorized**. The
 bus requests them from a gateway endpoint, `lazy_start(agent_id)`, open to
 peer uid `khonliang-bus` only. The gateway re-checks that the agent is
 installed and `lazy_eligible`, records an `auto_approved` `agent_restart`
-proposal (actor `policy:lazy-launch`), claims it, and dispatches through the
-broker. If the audit writer or the gateway is down, the lazy launch fails
-with the bus's existing clean cold-launch error. Supervisor crash restarts of
-autostart agents are the second preauthorized path: the bus requests them
-through the same endpoint (`supervisor_restart`), and they are audited the
-same way. Registration metadata sent by agents never grants lifecycle
-authority.
+proposal (actor `policy:lazy-launch`), and enqueues it with the broker, which
+claims it through `authorize_start` (§6.2). If the audit writer or the gateway is down, the lazy launch fails
+with the bus's existing clean cold-launch error. Registration metadata sent by
+agents never grants lifecycle authority.
 
 Scope limit: managed agents share the `khonliang` uid, so they can signal one
 another's processes directly. The lifecycle guarantee covers bus-managed
@@ -586,14 +598,21 @@ Recovery is per handler and never replays a mutation. Each handler reports
 `outcome_unknown`:
 
 - **Broker jobs**: the broker's record for the request decides. Never
-  received → `not_started`. Consumed with a result → that result. Consumed
-  without one → `outcome_unknown`.
+  received, or dropped before `authorize_start` → `not_started`. Still queued
+  → stays tracked (it will pass through `authorize_start` again). Running →
+  keep tracking its unit or job. Finished with a result → that result.
+  Started, but no result can be established → `outcome_unknown`. A cancelled
+  request is never reported as success. It is `not_started` only when the
+  broker proves it never started, and `outcome_unknown` otherwise.
 - **Config edits** (gateway-local): before the rename, the gateway spools an
   intent `{proposal_id, path, base_sha256, new_sha256, backup_id}`. At
   recovery, the current file hash decides: equal to `new_sha256` →
   `succeeded`, equal to `base_sha256` → `not_started`, anything else →
   `outcome_unknown`. With no intent entry, no write was attempted, so the
-  result is `not_started`.
+  result is `not_started`. A target is recovered before the gateway accepts
+  its next write. While a target is `outcome_unknown`, the gateway keeps the
+  intent entry and backup as evidence, beyond the normal retention limit, and
+  refuses new writes to that target until Tim resolves it.
 
 Access: proposal detail is readable by the proposer uid and approvers. Bus
 events carry only id, kind and state. Retention: keep everything; captured
