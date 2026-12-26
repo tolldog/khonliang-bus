@@ -204,8 +204,10 @@ class BusMCPAdapter:
                 transport=httpx.AsyncHTTPTransport(uds=self._uds_path), timeout=_timeout
             )
         else:
-            self._http = httpx.Client(timeout=_timeout)
-            self._async_http = httpx.AsyncClient(timeout=_timeout)
+            # trust_env=False: connect to the bus directly, never through an
+            # ambient HTTP(S)_PROXY, which would also receive the bus token.
+            self._http = httpx.Client(timeout=_timeout, trust_env=False)
+            self._async_http = httpx.AsyncClient(timeout=_timeout, trust_env=False)
         # The bus token authorizes the lifecycle tools (bus_start/stop/
         # restart_agent) and is sent on those requests only; without it they
         # report the bus's 401.
