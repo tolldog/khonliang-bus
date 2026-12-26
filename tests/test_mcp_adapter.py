@@ -780,6 +780,18 @@ def test_bus_token_sent_only_on_lifecycle_requests():
     assert all(auth is None for _, auth in others)
 
 
+def test_adapter_ignores_ambient_proxy(monkeypatch):
+    """The bus token must never be handed to an HTTP(S)_PROXY."""
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("NO_PROXY", "")
+    a = BusMCPAdapter("http://127.0.0.1:8788", bus_token=TEST_BUS_TOKEN)
+    try:
+        assert not a._async_http._mounts and not a._http._mounts
+    finally:
+        a._http.close()
+        _async_clients_to_close.append(a._async_http)
+
+
 @pytest.mark.parametrize("addr,local", [
     ("unix:///tmp/bus.sock", True),
     ("http://localhost:8788", True),
