@@ -15,20 +15,29 @@ Path resolution, shared by the bus and its clients:
 3. ``~/.khonliang/bus.token`` (next to ``bus.sock``).
 
 The bus creates the file (mode ``0600``) with a random token on first start
-and refuses to start if an existing file is a symlink, not owned by the bus
-user, readable by group/other, or empty. Rotate by replacing the file and
-restarting the bus.
+and refuses to start if an existing file is a symlink or other non-regular
+file, not owned by the bus user, readable by group/other, empty, or not one
+printable-ASCII token. Only the final path component is checked for symlinks:
+the parent directories must be trusted (writable only by the bus user or
+root). Rotate by replacing the file and restarting the bus and every client
+that holds the token.
 """
 
 from __future__ import annotations
 
 import hmac
 import os
+import re
 import secrets
 import stat
+import tempfile
 from pathlib import Path
 
 TOKEN_FILE_ENV = "KHONLIANG_BUS_TOKEN_FILE"
+
+# Visible ASCII, no whitespace: always a valid HTTP header value, so a bad
+# token file can never surface in a header-validation error message.
+_TOKEN_RE = re.compile(r"[\x21-\x7e]+")
 
 try:
     DEFAULT_TOKEN_PATH: Path | None = Path.home() / ".khonliang" / "bus.token"
@@ -52,15 +61,12 @@ def load_or_create_server_token(path: Path) -> str:
     other local users can read.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
+    if not os.path.lexists(path):
+        _publish_new_token(path)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    except FileExistsError:
-        pass
-    else:
-        with os.fdopen(fd, "w") as f:
-            f.write(secrets.token_urlsafe(32) + "\n")
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        # O_NONBLOCK: a FIFO planted at the path must not hang startup
+        # before fstat rejects it.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as e:
         raise SystemExit(f"bus: cannot open token file {path}: {e}")
     with os.fdopen(fd) as f:
@@ -77,7 +83,28 @@ def load_or_create_server_token(path: Path) -> str:
         token = f.read().strip()
     if not token:
         raise SystemExit(f"bus: token file {path} is empty")
+    if not _TOKEN_RE.fullmatch(token):
+        raise SystemExit(f"bus: token file {path} must hold one printable-ASCII token")
     return token
+
+
+def _publish_new_token(path: Path) -> None:
+    """Atomically create ``path`` holding a fresh token, never overwriting.
+
+    The token is fully written to a private (``0600``) temp file first, then
+    hard-linked into place, so a concurrent reader never sees a partial file;
+    if another starter won the race its file is kept.
+    """
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".bus.token.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_urlsafe(32) + "\n")
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            pass
+    finally:
+        os.unlink(tmp)
 
 
 def read_client_token(explicit: str | None = None) -> str | None:
@@ -85,10 +112,11 @@ def read_client_token(explicit: str | None = None) -> str | None:
 
     A client without the token still works for every unauthenticated route;
     only the lifecycle routes reject it. An explicitly configured path
-    (argument or env) that cannot be read raises ``OSError``: that is a
-    misconfiguration, not an unprivileged client.
+    (argument or env) that cannot be read or is empty raises ``OSError``:
+    that is a misconfiguration, not an unprivileged client. A token that is
+    not one printable-ASCII word raises ``ValueError`` (without echoing it).
     """
-    configured = explicit or os.environ.get(TOKEN_FILE_ENV, "").strip()
+    configured = is_token_file_configured(explicit)
     path = resolve_token_path(explicit)
     if path is None:
         return None
@@ -98,11 +126,27 @@ def read_client_token(explicit: str | None = None) -> str | None:
         if configured:
             raise
         return None
-    return token or None
+    if not token:
+        if configured:
+            raise OSError(f"bus token file {path} is empty")
+        return None
+    if not _TOKEN_RE.fullmatch(token):
+        raise ValueError(f"bus token file {path} must hold one printable-ASCII token")
+    return token
 
 
-def bearer_matches(authorization: str | None, token: str) -> bool:
-    """Constant-time check of an ``Authorization: Bearer <token>`` header."""
+def is_token_file_configured(explicit: str | None = None) -> bool:
+    """Whether a token file was chosen explicitly (argument or env)."""
+    return bool(explicit or os.environ.get(TOKEN_FILE_ENV, "").strip())
+
+
+def bearer_matches(authorization: str | None, token: str | None) -> bool:
+    """Constant-time check of an ``Authorization: Bearer <token>`` header.
+
+    An empty or missing expected token never matches.
+    """
+    if not token:
+        return False
     scheme, _, supplied = (authorization or "").partition(" ")
     if scheme.lower() != "bearer":
         return False

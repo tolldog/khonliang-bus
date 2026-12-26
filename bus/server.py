@@ -3592,7 +3592,8 @@ def create_app(
     """Build the bus app.
 
     ``bus_token`` gates the agent lifecycle routes (see ``bus/auth.py``).
-    Without it those routes answer 503: they never run unauthenticated.
+    Without it (None or empty) those routes answer 503: they never run
+    unauthenticated.
     Kept out of ``config`` so the secret never sits in ``BusServer.config``.
     """
     db = BusDB(db_path)
@@ -3683,7 +3684,7 @@ def create_app(
     # readiness probe.
 
     def require_bus_token(authorization: str | None = Header(default=None)) -> None:
-        if bus_token is None:
+        if not bus_token:
             raise HTTPException(
                 status_code=503,
                 detail="lifecycle routes disabled: bus started without a token",

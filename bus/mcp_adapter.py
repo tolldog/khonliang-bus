@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -39,6 +40,7 @@ import socket
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from mcp.server.fastmcp import Context, FastMCP
@@ -109,7 +111,7 @@ MCP_TOOL_NAME_PREFIX: str = _mcp_tool_prefix(DEFAULT_MCP_SERVER_KEY)
 # Discovery moved to the dependency-free bus.discovery (fr_khonliang-bus_70862caa
 # PR 2) so non-MCP clients (the log agent) can import it without dragging in the
 # optional ``mcp`` package. Re-exported here for existing callers.
-from bus.auth import TOKEN_FILE_ENV, read_client_token
+from bus.auth import TOKEN_FILE_ENV, is_token_file_configured, read_client_token
 from bus.discovery import BUS_SOCK_PATH, _socket_live, discover_bus  # noqa: F401
 
 
@@ -194,23 +196,22 @@ class BusMCPAdapter:
         # default, so slow skills can run to completion while short calls
         # still return quickly.
         _timeout = httpx.Timeout(self.default_timeout_s)
-        # The bus token authorizes the lifecycle tools (bus_start/stop/
-        # restart_agent); without it they report the bus's 401.
-        _headers = {"Authorization": f"Bearer {bus_token}"} if bus_token else None
         if self._uds_path is not None:
             self._http = httpx.Client(
-                transport=httpx.HTTPTransport(uds=self._uds_path),
-                timeout=_timeout,
-                headers=_headers,
+                transport=httpx.HTTPTransport(uds=self._uds_path), timeout=_timeout
             )
             self._async_http = httpx.AsyncClient(
-                transport=httpx.AsyncHTTPTransport(uds=self._uds_path),
-                timeout=_timeout,
-                headers=_headers,
+                transport=httpx.AsyncHTTPTransport(uds=self._uds_path), timeout=_timeout
             )
         else:
-            self._http = httpx.Client(timeout=_timeout, headers=_headers)
-            self._async_http = httpx.AsyncClient(timeout=_timeout, headers=_headers)
+            self._http = httpx.Client(timeout=_timeout)
+            self._async_http = httpx.AsyncClient(timeout=_timeout)
+        # The bus token authorizes the lifecycle tools (bus_start/stop/
+        # restart_agent) and is sent on those requests only; without it they
+        # report the bus's 401.
+        self._lifecycle_headers = (
+            {"Authorization": f"Bearer {bus_token}"} if bus_token else None
+        )
         self._closed = False
         self.mcp = FastMCP("khonliang-bus")
         self._registered_tools: set[str] = set()
@@ -754,7 +755,7 @@ class BusMCPAdapter:
             registry (the agent may advertise new skills) and fires
             ``tools/list_changed`` so the MCP client re-lists tools.
             """
-            result = await adapter._async_post(f"/v1/install/{agent_id}/start", {})
+            result = await adapter._lifecycle_post(agent_id, "start")
             response = _format_lifecycle("start", agent_id, result)
             await adapter._refresh_and_notify(ctx)
             return response
@@ -767,7 +768,7 @@ class BusMCPAdapter:
             adapter's skill-tool registry afterwards (the stopped agent's
             tools go away) and fires ``tools/list_changed``.
             """
-            result = await adapter._async_post(f"/v1/install/{agent_id}/stop", {})
+            result = await adapter._lifecycle_post(agent_id, "stop")
             response = _format_lifecycle("stop", agent_id, result)
             await adapter._refresh_and_notify(ctx)
             return response
@@ -782,7 +783,7 @@ class BusMCPAdapter:
             advertise new or different skills after a code change) and
             fires ``tools/list_changed``.
             """
-            result = await adapter._async_post(f"/v1/install/{agent_id}/restart", {})
+            result = await adapter._lifecycle_post(agent_id, "restart")
             response = _format_lifecycle("restart", agent_id, result)
             await adapter._refresh_and_notify(ctx)
             return response
@@ -1831,11 +1832,25 @@ class BusMCPAdapter:
         except Exception as e:
             return {"error": str(e)}
 
-    async def _async_post(self, path: str, body: dict, http_timeout: float | None = None) -> dict:
+    async def _lifecycle_post(self, agent_id: str, op: str) -> dict:
+        """POST /v1/install/{id}/{op} with the bus token (if any)."""
+        return await self._async_post(
+            f"/v1/install/{agent_id}/{op}", {}, headers=self._lifecycle_headers
+        )
+
+    async def _async_post(
+        self,
+        path: str,
+        body: dict,
+        http_timeout: float | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> dict:
         try:
             kwargs: dict = {"json": body}
             if http_timeout is not None:
                 kwargs["timeout"] = httpx.Timeout(http_timeout)
+            if headers:
+                kwargs["headers"] = headers
             r = await self._async_http.post(f"{self.bus_url}{path}", **kwargs)
             return r.json()
         except httpx.TimeoutException as e:
@@ -1944,6 +1959,19 @@ def _resolve_default_timeout(cli_value: float | None) -> float:
     return DEFAULT_MCP_TIMEOUT_S
 
 
+def _is_local_bus(addr: str) -> bool:
+    """Whether ``addr`` is this host's bus (UDS or a loopback TCP host)."""
+    if addr.startswith("unix://"):
+        return True
+    host = urlparse(addr).hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description="khonliang-bus MCP adapter")
     parser.add_argument(
@@ -1993,7 +2021,8 @@ def main():
         help=(
             "Bus token file; required only for bus_start_agent / "
             f"bus_stop_agent / bus_restart_agent. Default: env {TOKEN_FILE_ENV}, "
-            "then ~/.khonliang/bus.token if present."
+            "then ~/.khonliang/bus.token if present and the bus is local "
+            "(unix:// or a loopback host)."
         ),
     )
     args = parser.parse_args()
@@ -2008,11 +2037,15 @@ def main():
         default_timeout = _resolve_default_timeout(args.default_timeout)
     except ValueError as exc:
         parser.error(str(exc))
-    try:
-        bus_token = read_client_token(args.token_file)
-    except OSError as exc:
-        parser.error(f"cannot read bus token file: {exc}")
     bus_addr = discover_bus(args.bus)
+    # The default token file belongs to the local bus; send it to a remote bus
+    # only when the operator chose the file explicitly.
+    bus_token = None
+    if is_token_file_configured(args.token_file) or _is_local_bus(bus_addr):
+        try:
+            bus_token = read_client_token(args.token_file)
+        except (OSError, ValueError) as exc:
+            parser.error(f"cannot use bus token file: {exc}")
     adapter = BusMCPAdapter(
         bus_addr,
         default_timeout_s=default_timeout,
