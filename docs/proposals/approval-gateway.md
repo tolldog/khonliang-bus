@@ -50,7 +50,7 @@ agent (omp uid / khonliang uid)
 khonliang-gateway  (own process, user khonliang-gw)
    ├─ request schema + policy engine
    ├─ approval broker ──► notify-bridge / omp-worker (notification only)
-   ├─ executor ──sudo exact argv──► root-owned helpers (fixed op catalogs)
+   ├─ executor ──polkit: start gw-*@<id>──► helper units (fixed op catalogs)
    ├─ egress filter (blocked sources + redaction + size caps)
    └─ audit client ──UDS──► khonliang-audit (append-only writer, own user)
 ```
@@ -68,7 +68,7 @@ Decisions:
 - **Principal = Unix uid.** All fleet agents share `khonliang`, so per-agent
   attribution inside that uid is a label only (open question 9).
 - **The gateway user holds no broad privilege.** It can run a fixed set of
-  root-owned helpers through exact sudoers entries, write the agent-editable
+  root-owned helper units (polkit-restricted to `gw-*@*`), write the agent-editable
   config files, and read allowlisted log sources. It cannot modify its own
   policy, the helpers, unit files or the audit store.
 - **The bus supervisor gets its own uid** (`khonliang-bus`) with a private DB
@@ -86,7 +86,7 @@ Every request has the same envelope. Unknown fields are rejected.
   "params": {
     "file": "bus_yaml",
     "base_sha256": "…",
-    "diff": "--- a/bus.yaml\n+++ b/bus.yaml\n@@ …"
+    "ops": [{"set": "lazy_launch_timeout_s", "value": 60}]
   },
   "reason": "Raise lazy_launch_timeout_s to 60; cold reviewer launches time out (bug_…).",
   "refs": ["fr_khonliang-bus_59d80d86"],
@@ -99,15 +99,21 @@ supports, and anything else is rejected at submit. `dry_run` dispatches to a
 separate handler that cannot mutate anything. It is not a flag passed to the
 mutating handler.
 
+Config edits are **typed field operations** (`set` / `unset` on allowlisted
+key paths), not raw diffs. The client may let an agent write a diff, but it
+compiles the diff to `ops` before submitting. Comments, context lines and
+other free text never enter the executable record. The approver sees the ops
+plus the rendered before/after diff that the gateway computes from the base.
+
 | kind | modes | params | executes |
 |---|---|---|---|
 | `read` | `read` | `source` (a **named** source from the policy, e.g. `journal:tabbyapi`, `journal:khonliang-bus`, `agent_log:<agent_id>`), `since`, `lines` | `journalctl -u <unit-from-source>` / allowlisted log file, then egress filter |
 | `deploy` | `dry_run`, `apply` | `repo` (registered name, from a target catalog that excludes the gateway, audit writer, helpers and bus control plane), `ref` (40-hex SHA reachable from `origin/main`) | `apply`: helper `gw-deploy <repo> <sha>` (§6.2). `dry_run`: unprivileged `gw-deploy-plan` run as `khonliang-gw`, which lists the changed files and services between the deployed SHA and `ref` and needs no privilege. |
 | `agent_restart` | `apply` | `agent_id` (installed, from the bus registry), `op` (`restart`\|`stop`\|`start`) | bus lifecycle route over the authenticated control interface (§6.3) |
-| `config_edit` | `dry_run`, `apply` | `file` (a **named** agent-editable config from the policy), `base_sha256`, `diff` | patch, field-allowlist and invariant check, atomic replace (§6.4) |
-| `residency_policy_edit` | `dry_run`, `apply` | `base_sha256`, `diff` (file fixed) | same as `config_edit`, with the residency-policy field allowlist and invariants |
+| `config_edit` | `dry_run`, `apply` | `file` (a **named** agent-editable config from the policy), `base_sha256`, `ops` (typed field operations) | apply ops, field-allowlist and invariant check, atomic replace (§6.4) |
+| `residency_policy_edit` | `dry_run`, `apply` | `base_sha256`, `ops` (file fixed) | same as `config_edit`, with the residency-policy field allowlist and invariants |
 | `service_op` | `apply` | `unit` (from an allowlist of `khonliang-*` units), `op` (`restart`\|`start`\|`stop`\|`reload`) | helper `gw-systemctl <op> <unit>` |
-| `db_reset` | `dry_run`, `apply` | `db` (registered name), `operation` (catalog entry, e.g. `reset_failed_entries`), `args` (typed per operation) | `apply`: helper `gw-db <db> <operation> …`, which takes a backup, then runs parameterized SQL in a transaction. `dry_run`: the catalog's count query over a read-only connection (`mode=ro`), no helper. |
+| `db_reset` | `dry_run`, `apply` | `db` (registered name), `operation` (catalog entry, e.g. `reset_failed_entries`), `args` (typed per operation) | `apply`: helper `gw-db <db> <operation> …`, which takes a backup, then runs parameterized SQL in a transaction. `dry_run`: helper `gw-db-count <db> <operation> …`, which runs only the catalog's count query and returns one integer. The gateway gets no access to DB files. |
 
 Not agent kinds, and handled by the operator directly:
 
@@ -134,22 +140,25 @@ The gateway adds fields the proposer cannot set:
   `{kind, mode, params, resolved, policy_version}`.
 
 **Payloads are typed, restricted and secret-free by construction.** Every
-param has a declared type. A `config_edit` diff may only change fields on the
+param has a declared type. A `config_edit` may only change fields on the
 file's editable-field allowlist (§4), and each of those fields has a value
 type (int range, enum, bool, or a string matching a narrow pattern). No
-editable field holds a credential. Secrets are referenced by name, never
-inlined. As an extra gate, a payload or `reason` that matches any redaction
-rule (§7.2) is **rejected** (`rejected_by_policy: secret-in-payload`), never
-rewritten. The accepted canonical payload is the **executable record**: those
-exact bytes are stored, shown to the approver and executed. Display and audit
-projections (previews, bus events) are derived from it and filtered
-separately. They are never used for execution.
+editable field holds a credential, so a well-typed payload cannot carry one
+except as a narrow-pattern string. Secrets are referenced by name, never
+inlined. As an extra gate, a payload that matches any redaction rule (§7.2) is
+**rejected** (`rejected_by_policy: secret-in-payload`), never rewritten. The
+accepted canonical payload (`kind`, `mode`, typed `params`) is the
+**executable record**: those exact bytes are stored, shown to the approver and
+executed. Free-text metadata (`reason`, `refs`, labels) lives outside the
+executable record, passes the egress filter before it is stored, and never
+influences execution. Rejected input is not stored, only the rejection rule
+id.
 
 ## 4. Policy: rules per action kind
 
 The policy file is **root-owned, mode `0644`**, and not writable by any agent
 user or by `khonliang-gw`. The same applies to the helpers, the gateway's own
-unit file and drop-ins, the sudoers drop-in, deploy hooks and the bus launch
+unit file and drop-ins, the polkit rules, deploy hooks and the bus launch
 specs. Tim changes them by hand. The gateway reloads the policy on SIGHUP and
 records the new `policy_version`.
 
@@ -192,7 +201,7 @@ approvers: {uids: [<tim-uid>]}
 
 Each `config_files` entry also carries an **editable-field allowlist**
 (dotted key paths with value types) and **semantic invariants**, for example
-"`lazy_launch_timeout_s` is an int in 5..600". A diff that touches any other
+"`lazy_launch_timeout_s` is an int in 5..600". An op that touches any other
 field is rejected. Fields that redirect authorization, execution, credentials
 or output stay operator-only: launch commands, args, cwd, executable paths,
 URLs, bind addresses, log dirs, auth settings and secret references. The first
@@ -218,7 +227,8 @@ without auth, so an answer that arrives through either is never an approval.
 Accepted approval paths:
 
 1. **Local CLI** run by an approver uid: `khonliang-gateway show <id>` prints
-   the full normalized request (the complete diff, resolved targets, digest).
+   the full normalized request (the ops, the rendered before/after diff,
+   resolved targets, digest).
    `khonliang-gateway approve <id> <approval_digest>` or `reject <id>` records
    the decision. The gateway checks `SO_PEERCRED` uid against `approvers`.
    Agent uids (`omp`, `khonliang`, `khonliang-gw`) can never be approvers.
@@ -242,28 +252,51 @@ hours.
 ### 6.1 Host and user
 
 The gateway runs on the prod host (tolltop-ai) as `khonliang-gw`, under a
-systemd unit with `ProtectHome=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`
-and `ReadWritePaths=` limited to the agent-editable config directory, the
-gateway state dir and the private backup dir. Child processes get a fixed
-`PATH` and environment, with no inherited secrets.
+systemd unit with `ProtectHome=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`,
+`NoNewPrivileges=yes` and `ReadWritePaths=` limited to the agent-editable
+config directory, the gateway state dir and the private backup dir. Child
+processes get a fixed `PATH` and environment, with no inherited secrets.
 
 ### 6.2 Privileged helpers
 
-Anything that needs root goes through small helpers (`gw-deploy`,
-`gw-systemctl`, `gw-db`). They are root-owned, `0755`, installed outside any
-agent- or gateway-writable path, and each validates its own arguments against
-a root-owned catalog (registered repos, 40-hex SHAs, allowlisted unit names,
-named DB operations). The sudoers drop-in lists **each helper with fixed
-argument shapes**. It never grants `systemctl`, `khonliang-deploy` or a shell
-directly. Helpers read nothing from agent-writable locations.
+Anything that needs privilege goes through small helpers (`gw-deploy`,
+`gw-systemctl`, `gw-db`, `gw-db-count`). They are root-owned, `0755`, installed
+outside any agent- or gateway-writable path, and each validates its own
+arguments against a root-owned catalog (registered repos, 40-hex SHAs,
+allowlisted unit names, named DB operations).
+
+Helpers are **not** run through sudo, because a sudo child would inherit the
+gateway's mount sandbox and `NoNewPrivileges`. Each helper is a templated
+oneshot unit (`gw-deploy@.service`, …) with its own user, sandbox and
+`ReadWritePaths=`. A polkit rule allows `khonliang-gw` to start only `gw-*@*`
+units. The instance name is an opaque request id. The helper reads its
+arguments from `<gateway-state-dir>/requests/<id>.json`, which the gateway
+writes after the claim, and validates them against the catalog itself. The
+helper runs with the privilege its unit grants, e.g. `gw-db-count` runs as a
+read-only DB user with only the catalog count queries. No sudoers entries are
+needed, so `systemctl`, `khonliang-deploy` and shells are never granted to
+`khonliang-gw`. Helpers read nothing from agent-writable locations.
 
 `gw-deploy` runs **operator-owned deploy logic only**. It never runs, as root,
 code supplied by the repo (scripts, hooks, build steps, package install
-hooks). Build and install steps that need repo code run unprivileged as the
-service's runtime user in a sandboxed unit. The root part only swaps the
-built release into place and restarts allowlisted units. The target catalog
-cannot name the gateway, the audit writer, the helpers, the bus control plane
-or their dependencies. Changes to those components are operator operations.
+hooks). The handoff from build to activation works like this:
+
+1. **Build** runs as `khonliang-build`, a credential-free user, in a
+   sandboxed unit with no network after fetch. It writes only to its own
+   build dir.
+2. **Seal**: the `gw-deploy` unit (root) copies the build output into
+   root-owned staging, checks that the source tree matches the approved SHA
+   (`git archive` tree hash recorded at fetch), and records a manifest hash.
+   It reads the build dir only as the copy source, and the copy is verified
+   against the manifest.
+3. **Activate**: the helper switches the release symlink in root-owned
+   staging and restarts allowlisted units through `gw-systemctl` semantics.
+   The gateway never writes release dirs. The helper's own unit holds the
+   write paths.
+
+The target catalog cannot name the gateway, the audit writer, the helpers, the
+bus control plane or their dependencies. Changes to those components are
+operator operations.
 
 ### 6.3 Bus lifecycle routes are a bypass today
 
@@ -287,6 +320,18 @@ whatever the gateway does. Before `agent_restart` is gated:
 This is a separate bus change, tracked as `bug_khonliang-bus_bd5d7d30` so it
 can land first.
 
+Process ownership: today the supervisor starts agents with `Popen` in its own
+process (`bus/server.py`, `_start_process`), so moving the bus to its own uid
+would give children that uid. In Phase 4 the supervisor launches agents
+through `khonliang-agent@<agent_id>.service` units instead: an operator-owned
+template with `User=khonliang` and a clean environment. A polkit rule lets
+`khonliang-bus` start, stop and restart only those units, for installed agents
+only. Lazy launches triggered by public skill calls (`lazy_eligible`) start a
+unit the operator has already installed, so they are **preauthorized**. Each
+one is appended to the audit log as an `auto_approved` `agent_restart` with
+actor `policy:lazy-launch`. Registration metadata sent by agents never grants
+lifecycle authority.
+
 Scope limit: managed agents share the `khonliang` uid, so they can signal one
 another's processes directly. The lifecycle guarantee covers bus-managed
 start/stop/restart and launch specs. It does not cover same-uid signals until
@@ -305,7 +350,7 @@ Steps, all relative to one directory fd opened with
    from before step 2 through step 5.
 2. Open the target, check that it is a regular file, and compare its sha256
    with `base_sha256`. A mismatch gives `conflict`.
-3. Apply the diff in memory, check that only allowlisted fields changed, and
+3. Apply the ops in memory, check that only allowlisted fields changed, and
    run the type checks and semantic invariants.
 4. Write the result to a temp file in the same directory and `fsync` it.
    Copy the old file to the private backup store and give it an opaque
@@ -381,8 +426,16 @@ Tests (Phase 1) use a synthetic fixture corpus only: fake keys in each format;
 quoted, multi-line, malformed and size-boundary cases; a synthetic
 TabbyAPI-style startup block with fake `api_key:` and `admin_key:` values,
 including a key on its own continuation line and an unlabelled standalone key
-line, none of which may survive in either profile; and ordinary log lines
-that **must survive**, so the filter stays useful.
+line, none of which may survive the `allowlist` profile; labelled formats
+that the `default` profile must redact; and ordinary log lines that **must
+survive**, so the filter stays useful. The `default` profile is only claimed
+to catch the formats in the table.
+
+The profile follows **provenance, not route**. Every source that carries
+TabbyAPI output, or mixes output from several services, uses the `allowlist`
+profile: its journal, `status:` output, agent logs that capture its stdout,
+and any artifact derived from those. A source with no safe-record projection
+yet is disabled, not served with `default`.
 
 The filter is a library, so the bus log skills and the log agent can adopt it
 later (follow-up FR).
@@ -454,7 +507,17 @@ is rejected.
 Execution claim: the **writer** performs the claim `approved | auto_approved →
 executing` as one conditional transaction, and acknowledges only after
 commit. The gateway starts the side effect only after that acknowledgement.
-Each proposal therefore executes at most once.
+Each proposal therefore executes at most once. The dispatch-boundary checks
+run under the per-target lock and a shared policy lock that SIGHUP reload
+takes exclusively: not expired, `policy_version` current, resolved targets
+unchanged. They run immediately before the claim, and the claim transaction
+re-checks `expires_at`.
+
+Writer loss after claim: the gateway appends the outcome to a local spool
+(`<gateway-state-dir>/spool/`, fsynced) and replays it to the writer when the
+writer returns. If both the outcome and the spool entry are missing (gateway
+crash), the proposal becomes `outcome_unknown` at recovery. It is never
+re-executed.
 
 Access: proposal detail is readable by the proposer uid and approvers. Bus
 events carry only id, kind and state. Retention: keep everything; captured
@@ -475,7 +538,7 @@ output is capped in `detail_json`.
 | Helper exceeds per-kind timeout (deploy 15 min, service_op 2 min, db_reset 5 min) | Process group killed → `outcome_unknown` (a kill does not prove the work stopped, e.g. a deploy half done). Human notified; reconciliation is a manual check plus, if needed, a new proposal. |
 | Non-zero exit | `failed` with exit code and filtered stderr. No automatic retry or rollback; rollback is a new proposal referencing the `backup_id`. |
 | Gateway restarts | Pending proposals survive (stored payload is the executable payload, §3). Any proposal in `executing` becomes `outcome_unknown` and Tim is notified; it is never re-executed. |
-| Concurrent proposals on one target | Executions serialized by a per-target lock; stale config diffs caught by the base hash. |
+| Concurrent proposals on one target | Executions serialized by a per-target lock; stale config edits caught by the base hash. |
 | Egress filter error or oversize output | Error with no partial content; `filter_error` / `output_too_large`. |
 
 ## 10. Rollout phases
@@ -508,10 +571,15 @@ output is capped in `detail_json`.
      behind the gateway first;
    - `gateway read journal:tabbyapi` returns useful lines, with neither key
      present (checked by a fixture-based test plus a manual check by Tim,
-     since agents must not see the real keys).
+     since agents must not see the real keys);
+   - an inventory of privileged routes agents can still call is done, and
+     each is disabled or operator-only. It includes the bus webhook mutators,
+     which use stored tokens behind unauthenticated bus routes when enabled.
+     Legacy log and artifact routes that conflict with the guarantee are
+     closed before sign-off, not deferred.
 5. **Tuning.** Expand auto-approve rules based on audit data.
 
-Phases 1–3 are development work in PRs. Phase 4 changes users, groups, sudoers
+Phases 1–3 are development work in PRs. Phase 4 changes users, groups, sudoers, polkit rules
 and file ownership on prod. Agents write it up and do not execute it.
 
 ## 11. Open questions for Tim
@@ -529,7 +597,8 @@ and file ownership on prod. Agents write it up and do not execute it.
 4. **Auto-approve scope**: besides reads and dry-runs, anything auto-approved
    from day one (e.g. restarting non-core agents)?
 5. **Expiry default**: is 48 h right?
-6. **Phase 4**: timing, and who runs the user/group/sudoers/ownership change?
+6. **Phase 4**: timing, and who runs the user/group/sudoers/polkit/ownership
+   change?
 7. **DB reset catalog**: which named operations go into the first catalog
    (e.g. which DB and table the FAILED-entry reset targets)?
 8. **TabbyAPI**: the token file path for `secret_paths`, and whether TabbyAPI
