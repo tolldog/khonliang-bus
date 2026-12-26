@@ -95,6 +95,9 @@ Every request has the same envelope. Unknown fields are rejected.
 }
 ```
 
+`refs` entries must be tracker ids (`fr_…`, `bug_…`, `dogfood_…`,
+`milestone_…`) or PR URLs on registered repos. Anything else is rejected.
+
 `mode` is `apply`, `dry_run`, or `read`. Each kind declares which modes it
 supports, and anything else is rejected at submit. `dry_run` dispatches to a
 separate handler that cannot mutate anything. It is not a flag passed to the
@@ -110,7 +113,7 @@ plus the rendered before/after diff that the gateway computes from the base.
 |---|---|---|---|
 | `read` | `read` | `source` (a **named** source from the policy, e.g. `journal:tabbyapi`, `journal:khonliang-bus`, `agent_log:<agent_id>`), `since`, `lines` | `journalctl -u <unit-from-source>` / allowlisted log file, then egress filter |
 | `deploy` | `dry_run`, `apply` | `repo` (registered name, from a target catalog that excludes the gateway, audit writer, helpers and bus control plane), `ref` (40-hex SHA reachable from `origin/main`) | `apply`: helper `gw-deploy <repo> <sha>` (§6.2). `dry_run`: unprivileged `gw-deploy-plan` run as `khonliang-gw`, which lists the changed files and services between the deployed SHA and `ref` and needs no privilege. |
-| `agent_restart` | `apply` | `agent_id` (installed, from the bus registry), `op` (`restart`\|`stop`\|`start`) | bus lifecycle route over the authenticated control interface (§6.3) |
+| `agent_restart` | `apply` | `agent_id` (installed, from the bus registry), `op` (`restart`\|`stop`\|`start`) | broker job on `khonliang-agent@<agent_id>.service` (§6.2–6.3); the bus observes the new unit state |
 | `config_edit` | `dry_run`, `apply` | `file` (a **named** agent-editable config from the policy), `base_sha256`, `ops` (typed field operations) | apply ops, field-allowlist and invariant check, atomic replace (§6.4) |
 | `residency_policy_edit` | `dry_run`, `apply` | `base_sha256`, `ops` (file fixed) | same as `config_edit`, with the residency-policy field allowlist and invariants |
 | `service_op` | `apply` | `unit` (from an allowlist of `khonliang-*` units), `op` (`restart`\|`start`\|`stop`\|`reload`) | helper `gw-systemctl <op> <unit>` |
@@ -283,13 +286,25 @@ definition. Instead:
   `approval_digest`, typed args. The broker stores it in its own root-owned
   queue and atomically consumes it (rename to `consumed/` before starting the
   job). A request id runs at most once, even if the gateway crashes and
-  retries. The broker records the systemd job id and captures the result
-  (exit status plus stdout/stderr capped at 1 MiB) privately, and the gateway
-  fetches it by request id. Replay is idempotent: asking for a consumed id
-  returns its stored result or `running`, and never starts it again.
-- **Cancellation**: on timeout the gateway asks the broker to stop the job's
-  unit (`StopUnit`). The broker reports the final unit state. Work in flight
-  stays `outcome_unknown` unless the unit reports clean completion (§9).
+  retries. Replay is idempotent: asking for a consumed id returns its stored
+  result or `running`, and never starts it again.
+- **Per-request identity**: catalog jobs (deploy, db, count, import) run as
+  per-request instances `gw-<job>@<request_id>.service` of operator-installed
+  templates. The unit, its exit status and its captured output (capped at
+  1 MiB) therefore belong to exactly one request. Lifecycle jobs on shared
+  units (`khonliang-agent@<id>`, allowlisted service units) are tracked by the
+  systemd **job** object returned by `StartUnit`/`StopUnit`/`RestartUnit`. The
+  broker waits for that job's `JobRemoved` signal and records its result
+  (`done`, `failed`, `canceled`, `timeout`) against the request.
+- **Serialization**: the broker keeps a durable per-target queue in its own
+  root-owned state, so conflicting requests stay serialized across gateway
+  restarts. The gateway's per-target lock (§6.4) covers only gateway-local
+  writes.
+- **Cancellation** cancels the request, not the service. A queued request is
+  dropped and its result is `not_started`. A per-request job unit is stopped.
+  A lifecycle job is cancelled with `CancelJob`, and the managed service is
+  left in whatever state systemd reports. Any work that may have started is
+  `outcome_unknown` unless the job or unit reports completion (§9).
 - Each catalog job runs in its own unit with its own user, sandbox and
   `ReadWritePaths=`. For example, `gw-db-count` runs as a read-only DB user
   with only the catalog count queries. `systemctl`, `khonliang-deploy` and
@@ -300,20 +315,24 @@ definition. Instead:
 code supplied by the repo (scripts, hooks, build steps, package install
 hooks). The handoff from build to activation works like this:
 
-1. **Build** runs as `khonliang-build`, a credential-free user, in a
-   sandboxed unit with no network after fetch. It writes only to its own
-   build dir.
-2. **Freeze**: when the build finishes, `khonliang-build` writes a manifest
-   binding the commit SHA, the build job id, and each output path with its
-   mode and sha256. It then loses write access to the build dir (the build
-   unit ends and the dir is handed to the importer read-only).
-3. **Import**: a constrained importer job copies only manifest-listed regular
-   files into root-owned staging. It rejects symlinks, hard links, device
-   files, setuid/setgid bits, ownership metadata and any path outside the
-   catalog's release layout for that repo. It verifies every file's hash
-   against the manifest, and checks that the manifest's SHA and job id match
-   the approved request.
-4. **Activate**: the importer switches the release symlink in root-owned
+1. **Fetch** (trusted job, `gw-fetch@<request_id>`): fetches the registered
+   repo into a root-owned checkout, verifies that `HEAD` is the approved SHA
+   and is reachable from `origin/main`, and records the tree hash.
+2. **Build** runs as `khonliang-build`, a credential-free user, in a
+   sandboxed per-request unit with no network. It sees the checkout
+   read-only and writes only to a fresh output dir.
+3. **Freeze**: once the build unit has exited (`KillMode=control-group`, so
+   no `khonliang-build` process remains), the importer job renames the output
+   dir into root-owned handoff space and makes it root-owned and read-only
+   **before** reading anything. The build identity cannot modify it after
+   that point.
+4. **Import**: the importer computes the manifest itself and binds it to the
+   request id, the approved SHA and the build unit's invocation id. Any
+   build-written manifest is an inventory hint only. It copies only regular
+   files that match the catalog's release layout for that repo into
+   root-owned staging, and rejects symlinks, hard links, device files,
+   setuid/setgid bits and ownership metadata.
+5. **Activate**: the importer switches the release symlink in root-owned
    staging, then the broker restarts the repo's allowlisted units. Installed
    code runs only as the service's declared unprivileged user. The gateway
    never writes release dirs.
@@ -331,15 +350,25 @@ The bus serves `POST /v1/install`, `DELETE /v1/install/{id}` and
 can reach the bus can therefore run code as `khonliang` and restart any agent,
 whatever the gateway does. Before `agent_restart` is gated:
 
-- the lifecycle and install routes move to an authenticated control socket
-  (UDS only, `SO_PEERCRED` allowlist containing **only** `khonliang-gw`), and
-  are removed from TCP. The supervisor calls its own methods in-process and
-  does not use the socket;
+- the start/stop/restart routes are removed: the gateway, through the broker,
+  is the **single dispatch owner** for agent processes. The install and
+  uninstall routes become an operator-only CLI that writes the root-owned
+  launch catalog and installs the `khonliang-agent@<id>` instance;
 - the supervisor runs as its own uid (`khonliang-bus`, §2) with a private DB,
   so agents running as `khonliang` cannot reach the launch specs;
 - the agent-facing MCP tools for start/stop/restart/install are removed, or
   return a pointer to the gateway;
-- launch specs in the bus DB are only writable through that interface.
+- launch specs live in the root-owned launch catalog, not the bus DB.
+
+The supervisor keeps the **decisions** and gives up **dispatch**. Boot
+autostart, crash restart, lazy launch, idle stop and failed-cold-start cleanup
+are requests to the gateway (`supervisor_start`, `supervisor_restart`,
+`lazy_start`, `supervisor_stop`), which are preauthorized, audited and
+dispatched through the broker. The supervisor's reconciliation reads systemd
+unit state and does not dispatch anything itself. A stop requested through an
+approved `agent_restart op=stop` is recorded as an **intentional stop**, and
+the gateway refuses `supervisor_restart` for that agent until a later approved
+start.
 
 This is a separate bus change, tracked as `bug_khonliang-bus_bd5d7d30` so it
 can land first.
@@ -398,11 +427,15 @@ Steps, all relative to one directory fd opened with
 
 ## 7. Egress filter
 
-One filter runs on **every field that leaves the gateway or is persisted**:
-read output, helper stdout/stderr, dry-run output, error text, notification
-previews, bus events, artifacts and every audit column (`reason`, `refs`,
-labels, idempotency keys, `detail_json`). Backups are never exposed. Only the
-opaque `backup_id` is.
+One filter runs on **every field that leaves the gateway or enters the audit
+log**: read output, helper stdout/stderr, dry-run output, error text,
+notification previews, bus events, artifacts and every audit column
+(`reason`, `refs`, labels, idempotency keys, `detail_json`).
+
+**Private execution state** is separate and never exposed: the broker's raw
+captures, the gateway spool, request files and config backups. It is readable
+only by root or `khonliang-gw`, and kept for a bounded time (default 30 days).
+Agents see only filtered projections and opaque ids such as `backup_id`.
 
 ### 7.1 Blocked secret reads
 
@@ -546,9 +579,21 @@ re-checks `expires_at`.
 
 Writer loss after claim: the gateway appends the outcome to a local spool
 (`<gateway-state-dir>/spool/`, fsynced) and replays it to the writer when the
-writer returns. If both the outcome and the spool entry are missing (gateway
-crash), the proposal becomes `outcome_unknown` at recovery. It is never
-re-executed.
+writer returns. Replay is idempotent, keyed by proposal id and transition.
+
+Recovery is per handler and never replays a mutation. Each handler reports
+`not_started` only with positive evidence; anything else is
+`outcome_unknown`:
+
+- **Broker jobs**: the broker's record for the request decides. Never
+  received → `not_started`. Consumed with a result → that result. Consumed
+  without one → `outcome_unknown`.
+- **Config edits** (gateway-local): before the rename, the gateway spools an
+  intent `{proposal_id, path, base_sha256, new_sha256, backup_id}`. At
+  recovery, the current file hash decides: equal to `new_sha256` →
+  `succeeded`, equal to `base_sha256` → `not_started`, anything else →
+  `outcome_unknown`. With no intent entry, no write was attempted, so the
+  result is `not_started`.
 
 Access: proposal detail is readable by the proposer uid and approvers. Bus
 events carry only id, kind and state. Retention: keep everything; captured
@@ -566,10 +611,10 @@ output is capped in `detail_json`.
 | Policy version or resolved target changed between approval and execution | `stale`, not executed; re-approval needed. |
 | `config_edit` base hash mismatch | `conflict`, not applied. |
 | Patch or schema validation fails | `failed`, file untouched. |
-| Helper job exceeds per-kind timeout (deploy 15 min, service_op 2 min, db_reset 5 min) | Gateway asks the broker to `StopUnit` the job → `outcome_unknown` unless the unit reports clean completion (stopping does not prove a half-done deploy is consistent). Human notified; reconciliation is a manual check plus, if needed, a new proposal. |
+| Helper job exceeds per-kind timeout (deploy 15 min, service_op 2 min, db_reset 5 min) | Gateway asks the broker to cancel the request (§6.2: drop if queued, stop the per-request unit, or `CancelJob` for lifecycle jobs) → `outcome_unknown` unless the job or unit reports completion (stopping does not prove a half-done deploy is consistent). Human notified; reconciliation is a manual check plus, if needed, a new proposal. |
 | Non-zero exit | `failed` with exit code and filtered stderr. No automatic retry or rollback. Config rollback is a new typed `config_edit` (ops that restore the prior values, which the gateway can prefill from the `backup_id`) and needs approval like any edit. Deploy rollback is a new `deploy` of the previous SHA. DB rollback is operator-only. |
-| Gateway restarts | Pending proposals survive (stored payload is the executable payload, §3). For each proposal in `executing`, the gateway first replays its spool, then asks the broker for the request's result. Stored result → recorded. `running` → keep waiting. Unknown to the broker (never consumed) → `failed: not_started`. Only a consumed request with no result becomes `outcome_unknown`, with Tim notified. Nothing is re-executed. |
-| Concurrent proposals on one target | Executions serialized by a per-target lock; stale config edits caught by the base hash. |
+| Gateway restarts | Pending proposals survive (stored payload is the executable payload, §3). Each proposal in `executing` is recovered by its handler's rule (§8): spool replay first, then the broker record or the config intent. `outcome_unknown` notifies Tim. Nothing is re-executed. |
+| Concurrent proposals on one target | Executions serialized by the broker's durable per-target queue (broker jobs) or the gateway's per-target lock (config edits); stale config edits caught by the base hash. |
 | Egress filter error or oversize output | Error with no partial content; `filter_error` / `output_too_large`. |
 
 ## 10. Rollout phases
