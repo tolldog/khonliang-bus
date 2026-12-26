@@ -97,9 +97,13 @@ def test_bearer_scheme_is_case_insensitive(app):
 
 
 @pytest.mark.parametrize("method,path,body", MUTATING_ROUTES)
-def test_app_without_token_fails_closed(tmp_path, method, path, body):
-    app = create_app(db_path=str(tmp_path / "no-token.db"))
-    r = TestClient(app).request(method, path, json=body, headers=BUS_AUTH)
+@pytest.mark.parametrize("token", [None, ""], ids=["none", "empty"])
+@pytest.mark.parametrize(
+    "headers", [BUS_AUTH, {"Authorization": "Bearer "}], ids=["test-token", "empty-bearer"]
+)
+def test_app_without_token_fails_closed(tmp_path, method, path, body, token, headers):
+    app = create_app(db_path=str(tmp_path / "no-token.db"), bus_token=token)
+    r = TestClient(app).request(method, path, json=body, headers=headers)
     assert r.status_code == 503
 
 
@@ -170,6 +174,26 @@ def test_server_token_refuses_empty(tmp_path):
         load_or_create_server_token(path)
 
 
+def test_server_token_refuses_non_ascii_or_multiword(tmp_path):
+    path = tmp_path / "bus.token"
+    path.write_text("two\nlines")
+    path.chmod(0o600)
+    with pytest.raises(SystemExit, match="printable-ASCII"):
+        load_or_create_server_token(path)
+
+
+def test_server_token_refuses_fifo_without_hanging(tmp_path):
+    path = tmp_path / "bus.token"
+    os.mkfifo(path, 0o600)
+    with pytest.raises(SystemExit, match="not a regular file"):
+        load_or_create_server_token(path)
+
+
+def test_server_token_creation_leaves_no_temp_files(tmp_path):
+    load_or_create_server_token(tmp_path / "bus.token")
+    assert [p.name for p in tmp_path.iterdir()] == ["bus.token"]
+
+
 def test_server_token_refuses_symlink(tmp_path):
     target = tmp_path / "real.token"
     target.write_text(secrets.token_urlsafe(16))
@@ -201,6 +225,23 @@ def test_client_token_absent_default_is_none(tmp_path, monkeypatch):
     assert read_client_token() is None
 
 
+def test_client_token_rejects_malformed_without_echo(tmp_path, monkeypatch):
+    path = tmp_path / "bus.token"
+    path.write_text("secret part\r\ninjected")
+    monkeypatch.setenv(TOKEN_FILE_ENV, str(path))
+    with pytest.raises(ValueError) as exc:
+        read_client_token()
+    assert "secret" not in str(exc.value)
+
+
+def test_client_token_configured_but_empty_raises(tmp_path, monkeypatch):
+    path = tmp_path / "bus.token"
+    path.write_text("\n")
+    monkeypatch.setenv(TOKEN_FILE_ENV, str(path))
+    with pytest.raises(OSError, match="empty"):
+        read_client_token()
+
+
 def test_client_token_configured_but_unreadable_raises(tmp_path, monkeypatch):
     monkeypatch.setenv(TOKEN_FILE_ENV, str(tmp_path / "missing.token"))
     with pytest.raises(OSError):
@@ -214,3 +255,5 @@ def test_bearer_matches():
     assert bearer_matches(f"Bearer {TEST_BUS_TOKEN}", TEST_BUS_TOKEN)
     assert not bearer_matches(None, TEST_BUS_TOKEN)
     assert not bearer_matches(TEST_BUS_TOKEN, TEST_BUS_TOKEN)
+    assert not bearer_matches("Bearer ", "")
+    assert not bearer_matches("Bearer", None)

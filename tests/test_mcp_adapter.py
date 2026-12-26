@@ -84,7 +84,6 @@ def _wire_http(a: BusMCPAdapter, bus_client: TestClient) -> None:
         transport=httpx.ASGITransport(app=bus_client.app),
         base_url="http://testserver",
         timeout=httpx.Timeout(a.default_timeout_s),  # match production config
-        headers=a._async_http.headers,  # keep the adapter's bus-token header
     )
     _async_clients_to_close.append(a._async_http)
 
@@ -666,7 +665,9 @@ def _stub_async_post(adapter, response: dict) -> list[tuple[str, dict]]:
     """Replace adapter._async_post with a stub; returns a call-log list."""
     calls: list[tuple[str, dict]] = []
 
-    async def _stub(path: str, body: dict, http_timeout: float | None = None) -> dict:
+    async def _stub(
+        path: str, body: dict, http_timeout: float | None = None, headers: dict | None = None
+    ) -> dict:
         calls.append((path, body))
         return response
 
@@ -755,6 +756,41 @@ def test_lifecycle_tools_with_token_reach_bus(tmp_path):
     mcp = _token_bus_adapter(tmp_path, TEST_BUS_TOKEN).build()
     text = _extract_text(asyncio.run(mcp.call_tool("bus_start_agent", {"agent_id": "ghost"})))
     assert text.strip() == "ghost: start not installed"
+
+
+def test_bus_token_sent_only_on_lifecycle_requests():
+    seen: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, request.headers.get("authorization")))
+        if request.url.path.startswith("/v1/install/"):
+            return httpx.Response(200, json={"id": "ghost", "status": "stopped"})
+        return httpx.Response(200, json=[])
+
+    a = BusMCPAdapter("http://testserver", bus_token=TEST_BUS_TOKEN)
+    _async_clients_to_close.append(a._async_http)
+    a._async_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    _async_clients_to_close.append(a._async_http)
+    mcp = a.build()
+    text = _extract_text(asyncio.run(mcp.call_tool("bus_stop_agent", {"agent_id": "ghost"})))
+    assert text.strip() == "ghost: stop stopped"
+    assert seen[0] == ("/v1/install/ghost/stop", f"Bearer {TEST_BUS_TOKEN}")
+    others = seen[1:]
+    assert others, "refresh after stop should hit other bus routes"
+    assert all(auth is None for _, auth in others)
+
+
+@pytest.mark.parametrize("addr,local", [
+    ("unix:///tmp/bus.sock", True),
+    ("http://localhost:8788", True),
+    ("http://127.0.0.1:8788", True),
+    ("http://[::1]:8788", True),
+    ("http://tolltop.example:8788", False),
+    ("http://100.64.0.7:8788", False),
+])
+def test_default_token_only_for_local_bus(addr, local):
+    from bus.mcp_adapter import _is_local_bus
+    assert _is_local_bus(addr) is local
 
 
 def test_bus_lifecycle_transport_error(adapter):
