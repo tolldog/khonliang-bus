@@ -27,8 +27,9 @@ Goals:
    separate operator path. They are recorded with
    `khonliang-gateway record-operator-change`, which only approver uids can
    run, and which appends to the same audit log.
-2. Everything returned to an agent from a prod host passes one egress filter,
-   and reads of secret files are impossible through the gateway.
+2. Everything the gateway returns passes one egress filter, and reads of
+   secret files are impossible through it. Phase 4 closes or filters the other
+   routes that expose the same records (§10).
 3. An **audit log** records proposals, decisions, approvers and outcomes.
 
 Non-goals: replacing `khonliang-deploy` or the bus supervisor (the gateway
@@ -50,7 +51,7 @@ agent (omp uid / khonliang uid)
 khonliang-gateway  (own process, user khonliang-gw)
    ├─ request schema + policy engine
    ├─ approval broker ──► notify-bridge / omp-worker (notification only)
-   ├─ executor ──polkit: start gw-*@<id>──► helper units (fixed op catalogs)
+   ├─ executor ──UDS──► khonliang-gw-broker (root; fixed job catalog, one-shot requests)
    ├─ egress filter (blocked sources + redaction + size caps)
    └─ audit client ──UDS──► khonliang-audit (append-only writer, own user)
 ```
@@ -68,7 +69,7 @@ Decisions:
 - **Principal = Unix uid.** All fleet agents share `khonliang`, so per-agent
   attribution inside that uid is a label only (open question 9).
 - **The gateway user holds no broad privilege.** It can run a fixed set of
-  root-owned helper units (polkit-restricted to `gw-*@*`), write the agent-editable
+  root-owned helper jobs through the broker (§6.2), write the agent-editable
   config files, and read allowlisted log sources. It cannot modify its own
   policy, the helpers, unit files or the audit store.
 - **The bus supervisor gets its own uid** (`khonliang-bus`) with a private DB
@@ -158,7 +159,7 @@ id.
 
 The policy file is **root-owned, mode `0644`**, and not writable by any agent
 user or by `khonliang-gw`. The same applies to the helpers, the gateway's own
-unit file and drop-ins, the polkit rules, deploy hooks and the bus launch
+unit file and drop-ins, the broker and its catalog, deploy hooks and the bus launch
 specs. Tim changes them by hand. The gateway reloads the policy on SIGHUP and
 records the new `policy_version`.
 
@@ -266,16 +267,34 @@ arguments against a root-owned catalog (registered repos, 40-hex SHAs,
 allowlisted unit names, named DB operations).
 
 Helpers are **not** run through sudo, because a sudo child would inherit the
-gateway's mount sandbox and `NoNewPrivileges`. Each helper is a templated
-oneshot unit (`gw-deploy@.service`, …) with its own user, sandbox and
-`ReadWritePaths=`. A polkit rule allows `khonliang-gw` to start only `gw-*@*`
-units. The instance name is an opaque request id. The helper reads its
-arguments from `<gateway-state-dir>/requests/<id>.json`, which the gateway
-writes after the claim, and validates them against the catalog itself. The
-helper runs with the privilege its unit grants, e.g. `gw-db-count` runs as a
-read-only DB user with only the catalog count queries. No sudoers entries are
-needed, so `systemctl`, `khonliang-deploy` and shells are never granted to
-`khonliang-gw`. Helpers read nothing from agent-writable locations.
+gateway's mount sandbox and `NoNewPrivileges`. They are not started through
+a polkit grant either: systemd authorizes transient-unit creation with the
+same manage-units check, so a name or verb filter does not pin the unit
+definition. Instead:
+
+- **`khonliang-gw-broker`**: a small root daemon with a root-owned job
+  catalog. It listens on a UDS and authenticates callers with `SO_PEERCRED`.
+  Only `khonliang-gw` may call it. Jobs include start, stop and restart of
+  `khonliang-agent@<id>` for installed agent ids. Calls are D-Bus `StartUnit`/`StopUnit`/`RestartUnit`
+  on **operator-installed** units only, with mode `replace`. The broker never
+  calls `StartTransientUnit` or sets unit properties, and callers pass no job
+  settings.
+- **One-shot requests**: the gateway hands the broker a claimed request: id,
+  `approval_digest`, typed args. The broker stores it in its own root-owned
+  queue and atomically consumes it (rename to `consumed/` before starting the
+  job). A request id runs at most once, even if the gateway crashes and
+  retries. The broker records the systemd job id and captures the result
+  (exit status plus stdout/stderr capped at 1 MiB) privately, and the gateway
+  fetches it by request id. Replay is idempotent: asking for a consumed id
+  returns its stored result or `running`, and never starts it again.
+- **Cancellation**: on timeout the gateway asks the broker to stop the job's
+  unit (`StopUnit`). The broker reports the final unit state. Work in flight
+  stays `outcome_unknown` unless the unit reports clean completion (§9).
+- Each catalog job runs in its own unit with its own user, sandbox and
+  `ReadWritePaths=`. For example, `gw-db-count` runs as a read-only DB user
+  with only the catalog count queries. `systemctl`, `khonliang-deploy` and
+  shells are never granted to `khonliang-gw`, and helpers read nothing from
+  agent-writable locations.
 
 `gw-deploy` runs **operator-owned deploy logic only**. It never runs, as root,
 code supplied by the repo (scripts, hooks, build steps, package install
@@ -284,15 +303,20 @@ hooks). The handoff from build to activation works like this:
 1. **Build** runs as `khonliang-build`, a credential-free user, in a
    sandboxed unit with no network after fetch. It writes only to its own
    build dir.
-2. **Seal**: the `gw-deploy` unit (root) copies the build output into
-   root-owned staging, checks that the source tree matches the approved SHA
-   (`git archive` tree hash recorded at fetch), and records a manifest hash.
-   It reads the build dir only as the copy source, and the copy is verified
-   against the manifest.
-3. **Activate**: the helper switches the release symlink in root-owned
-   staging and restarts allowlisted units through `gw-systemctl` semantics.
-   The gateway never writes release dirs. The helper's own unit holds the
-   write paths.
+2. **Freeze**: when the build finishes, `khonliang-build` writes a manifest
+   binding the commit SHA, the build job id, and each output path with its
+   mode and sha256. It then loses write access to the build dir (the build
+   unit ends and the dir is handed to the importer read-only).
+3. **Import**: a constrained importer job copies only manifest-listed regular
+   files into root-owned staging. It rejects symlinks, hard links, device
+   files, setuid/setgid bits, ownership metadata and any path outside the
+   catalog's release layout for that repo. It verifies every file's hash
+   against the manifest, and checks that the manifest's SHA and job id match
+   the approved request.
+4. **Activate**: the importer switches the release symlink in root-owned
+   staging, then the broker restarts the repo's allowlisted units. Installed
+   code runs only as the service's declared unprivileged user. The gateway
+   never writes release dirs.
 
 The target catalog cannot name the gateway, the audit writer, the helpers, the
 bus control plane or their dependencies. Changes to those components are
@@ -324,13 +348,20 @@ Process ownership: today the supervisor starts agents with `Popen` in its own
 process (`bus/server.py`, `_start_process`), so moving the bus to its own uid
 would give children that uid. In Phase 4 the supervisor launches agents
 through `khonliang-agent@<agent_id>.service` units instead: an operator-owned
-template with `User=khonliang` and a clean environment. A polkit rule lets
-`khonliang-bus` start, stop and restart only those units, for installed agents
-only. Lazy launches triggered by public skill calls (`lazy_eligible`) start a
-unit the operator has already installed, so they are **preauthorized**. Each
-one is appended to the audit log as an `auto_approved` `agent_restart` with
-actor `policy:lazy-launch`. Registration metadata sent by agents never grants
-lifecycle authority.
+template with `User=khonliang` and a clean environment. The bus has no direct
+privilege over those units: every start, stop and restart goes through the
+gateway, which dispatches through the broker. Lazy launches triggered by public skill calls (`lazy_eligible`) start a
+unit the operator has already installed, so they are **preauthorized**. The
+bus requests them from a gateway endpoint, `lazy_start(agent_id)`, open to
+peer uid `khonliang-bus` only. The gateway re-checks that the agent is
+installed and `lazy_eligible`, records an `auto_approved` `agent_restart`
+proposal (actor `policy:lazy-launch`), claims it, and dispatches through the
+broker. If the audit writer or the gateway is down, the lazy launch fails
+with the bus's existing clean cold-launch error. Supervisor crash restarts of
+autostart agents are the second preauthorized path: the bus requests them
+through the same endpoint (`supervisor_restart`), and they are audited the
+same way. Registration metadata sent by agents never grants lifecycle
+authority.
 
 Scope limit: managed agents share the `khonliang` uid, so they can signal one
 another's processes directly. The lifecycle guarantee covers bus-managed
@@ -535,9 +566,9 @@ output is capped in `detail_json`.
 | Policy version or resolved target changed between approval and execution | `stale`, not executed; re-approval needed. |
 | `config_edit` base hash mismatch | `conflict`, not applied. |
 | Patch or schema validation fails | `failed`, file untouched. |
-| Helper exceeds per-kind timeout (deploy 15 min, service_op 2 min, db_reset 5 min) | Process group killed → `outcome_unknown` (a kill does not prove the work stopped, e.g. a deploy half done). Human notified; reconciliation is a manual check plus, if needed, a new proposal. |
-| Non-zero exit | `failed` with exit code and filtered stderr. No automatic retry or rollback; rollback is a new proposal referencing the `backup_id`. |
-| Gateway restarts | Pending proposals survive (stored payload is the executable payload, §3). Any proposal in `executing` becomes `outcome_unknown` and Tim is notified; it is never re-executed. |
+| Helper job exceeds per-kind timeout (deploy 15 min, service_op 2 min, db_reset 5 min) | Gateway asks the broker to `StopUnit` the job → `outcome_unknown` unless the unit reports clean completion (stopping does not prove a half-done deploy is consistent). Human notified; reconciliation is a manual check plus, if needed, a new proposal. |
+| Non-zero exit | `failed` with exit code and filtered stderr. No automatic retry or rollback. Config rollback is a new typed `config_edit` (ops that restore the prior values, which the gateway can prefill from the `backup_id`) and needs approval like any edit. Deploy rollback is a new `deploy` of the previous SHA. DB rollback is operator-only. |
+| Gateway restarts | Pending proposals survive (stored payload is the executable payload, §3). For each proposal in `executing`, the gateway first replays its spool, then asks the broker for the request's result. Stored result → recorded. `running` → keep waiting. Unknown to the broker (never consumed) → `failed: not_started`. Only a consumed request with no result becomes `outcome_unknown`, with Tim notified. Nothing is re-executed. |
 | Concurrent proposals on one target | Executions serialized by a per-target lock; stale config edits caught by the base hash. |
 | Egress filter error or oversize output | Error with no partial content; `filter_error` / `output_too_large`. |
 
@@ -579,7 +610,7 @@ output is capped in `detail_json`.
      closed before sign-off, not deferred.
 5. **Tuning.** Expand auto-approve rules based on audit data.
 
-Phases 1–3 are development work in PRs. Phase 4 changes users, groups, sudoers, polkit rules
+Phases 1–3 are development work in PRs. Phase 4 changes users, groups, sudoers, the broker catalog
 and file ownership on prod. Agents write it up and do not execute it.
 
 ## 11. Open questions for Tim
@@ -597,7 +628,7 @@ and file ownership on prod. Agents write it up and do not execute it.
 4. **Auto-approve scope**: besides reads and dry-runs, anything auto-approved
    from day one (e.g. restarting non-core agents)?
 5. **Expiry default**: is 48 h right?
-6. **Phase 4**: timing, and who runs the user/group/sudoers/polkit/ownership
+6. **Phase 4**: timing, and who runs the user/group/sudoers/broker/ownership
    change?
 7. **DB reset catalog**: which named operations go into the first catalog
    (e.g. which DB and table the FAILED-entry reset targets)?
