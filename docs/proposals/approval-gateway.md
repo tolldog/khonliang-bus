@@ -784,3 +784,447 @@ and file ownership on prod. Agents write it up and do not execute it.
     off-host append-only store controlled by Tim; alert Tim after two missed
     hourly anchors and send no proposal content. Rationale: A separate
     retention boundary makes prod-local history rewrites detectable.
+
+## 12. Plans, approval templates and precedent
+
+A plan authorizes follow-through on a direction Tim has reviewed, not a new
+capability or a general command. The gateway owns matching, verification,
+dispatch and audit. The coordinator owns implementation and review scheduling.
+
+### 12.1 Template catalog
+
+Load `templates/*.yaml` from the operator-owned policy directory (§4). Each
+file declares a unique name, an immutable positive integer version, typed
+slots, and named steps with a kind, parameter bindings, dependencies, condition
+IDs and a cap on executions. Changing a template requires a new version.
+Validate the catalog on load: unknown slots, kinds, conditions and bindings,
+cycles, and bindings that widen a slot's bounds are errors. Conditions are
+named gateway predicates, not expressions, hooks or shell commands.
+
+| Slot | Type and bounds |
+|---|---|
+| `refs` | 1–16 distinct §3 tracker IDs (`fr_`, `milestone_`, `bug_` or `dogfood_`); no arbitrary URLs in plans |
+| `repos` | 1–8 distinct registered GitHub repo IDs; each step selects one of these |
+| `pr_selector` | One `{repo, number}` with a positive 32-bit PR number, or `{repo, head_pattern}` scoped to the same upstream repo; ASCII branch name or literal prefix with a single trailing `*`, 128 bytes max, under a namespace allowed for the proposer by operator policy. Base branch is fixed to `main` |
+| `deploy_target` | Registered `{repo, host}` pair, repo equal to the merge step's repo, host fixed to `tolltop-ai`; only present for the deploy template |
+| `agents` | 0–8 distinct agent IDs from the deploy host's operator allowlist; only present for the deploy template |
+
+`pr-delivery` specifies: implement on the branch selected by `pr_selector` →
+arrange independent review → `merge: pr_merge`, with `pr_checks_pass`,
+`independent_review` and `pr_mergeable` conditions. Setup and review are
+coordinator tasks, not executable gateway steps; the gateway does not trust
+the coordinator's claim that either is complete. `pr-delivery-deploy` adds
+`deploy: deploy`, dependent on `merge`, with `merged_sha_on_main` and
+`host_idle`; it emits one `restart-<agent_id>: agent_restart` per listed
+agent, each dependent on `deploy` with `agent_installed`. The deploy `ref`
+binds to `merge.result.merge_sha`, never to a caller-chosen commit. A catalog
+entry can add conditions but cannot remove the mandatory checks in §12.3.
+Both initial templates set `max_executions: 1` on every executable step.
+
+### 12.2 Plan identity and bounds
+
+The gateway instantiates a template into an immutable plan. Its canonical
+JSON content has `schema_version`, `template: {name, version, digest}`,
+`policy_version`, `refs`, `repos`, `title`, `direction_summary`, and `steps`.
+Each step has `{step_id, kind, params, resolved_targets, depends_on,
+conditions, max_executions}`. `params` contains only exact values, a bounded
+PR selector, or a typed reference to a dependency's audited output.
+`resolved_targets` pins operator catalog bindings such as the GitHub repo ID,
+the deploy host and the installed agent ID. Filter display text before
+canonicalizing it (§7); cap the title at 160 bytes and summary at 2 KiB.
+Reject unknown fields and secret-bearing executable input (§3). Sort
+set-valued arrays by their stable IDs and sort steps by `step_id`; serialize
+using RFC 8785 canonical JSON. `plan_digest` is the lowercase SHA-256 hex of
+those UTF-8 bytes. Persist those bytes, not a reconstruction from current
+policy. The gateway assigns the submitted plan a ULID `plan_id`.
+
+The plan envelope includes `created_at`, `proposer_uid`, and the current
+window's `expires_at`. Time bounds are authority metadata, outside the
+content digest so that renewal can authorize identical content. The first
+window expires 48 hours after submission; approval does not extend it
+(§11 resolution 5). No window may exceed seven days from opening. A decision
+binds the plan ID, digest and specific window, including its expiry. Changing
+any canonical content requires approval of a new digest, not a renewal.
+
+### 12.3 Gateway-verified conditions
+
+- **`pr_merge`:** Read the open, non-draft PR from GitHub using its registered
+  repo identity, within the plan's repo set. Match the PR number or the
+  bounded same-repo branch selector and require base `main`. Read all pages
+  of check runs and commit statuses on its exact head SHA. Require the latest
+  run of each check (keyed by publisher App and check identity) and the
+  latest status per context to be successful; queued, missing required,
+  incomplete, skipped, neutral and failing results do not count. Also
+  require a successful GitHub Actions workflow run on that SHA matching at
+  least one operator-configured required workflow ID for the repo, and
+  require every workflow designated required to be present and successful.
+  A user-posted status cannot stand in for that workflow. For reviews,
+  group by immutable GitHub reviewer user ID, take the latest submitted
+  `APPROVED`, `CHANGES_REQUESTED` or `DISMISSED` review for each reviewer
+  (ordered by submission time, then review ID), and ignore comments and
+  pending reviews. No reviewer may have an outstanding `CHANGES_REQUESTED`,
+  even from an older head. At least one surviving `APPROVED` must have the
+  current head as its review commit and be by an operator-allowlisted
+  independent reviewer whose user ID differs from the PR author's. Require
+  GitHub to report the PR mergeable. Re-read the PR at dispatch and require
+  the same head, base, selector match and mergeable state; pass that verified
+  head as a server-enforced compare-and-merge guard (§12.4). Missing,
+  ambiguous or unavailable evidence fails closed.
+- **`deploy`:** Require a successful `merge` outcome with the exact squash
+  commit SHA from GitHub, the repo in the plan's repo set, and the registered
+  `tolltop-ai` target unchanged. From the trusted remote, refresh
+  `origin/main` and verify that the SHA is reachable from it. The gateway
+  must get an authoritative host-scoped admission barrier from the dispatcher
+  and OMP idle picker. When a deploy is otherwise ready, begin a drain:
+  hold new dispatcher admissions and OMP turns on that host, let already
+  admitted dispatcher entries run to completion and in-flight OMP turns
+  finish without preemption, then verify the dispatcher queue is empty,
+  no dispatcher work is active and no OMP worker is mid-turn. Work arriving
+  during the drain stays outside the host's admitted queue. On drain timeout
+  (operator-configured, default 30 min), release the barrier and retry later
+  with backoff while the plan is eligible and has drain attempts left. Before
+  holding admissions, the audit writer records each drain start in a plan
+  event with its window number and attempt ordinal. Cap starts per plan
+  window (operator-configured, default 3); changing the request key or
+  restarting the gateway does not reset the count. Include attempts used,
+  the cap and whether the step is parked in Tim's reminder digest. After
+  the final timeout, park the step and its dependents until Tim renews
+  the window or narrows the plan to remove the parked work (§12.5–12.6).
+  No execution slot has been claimed. Release the barrier promptly if the plan
+  becomes ineligible. Once idle, hold the barrier through activation;
+  record ownership against the durable broker request and recover its state
+  before resuming admissions. Missing host telemetry is not idleness. The
+  initiating worker can submit asynchronously and finish its turn during
+  the drain.
+- **`agent_restart`:** Require `op=restart`, the exact agent ID in the plan's
+  allowlist, and confirmation from the trusted installed registry that the
+  agent is still installed on the bound host. Verify the §6.3 intentional
+  stop and dispatch policy where applicable. Agent registration metadata and
+  proposer-supplied evidence never grant authority.
+
+### 12.4 Step execution
+
+Agents submit `execute plan P step S with params` through the gateway client
+(§12.8). The gateway authenticates by peer uid; only the plan proposer uid
+or Tim can request a step in this slice. It matches the step ID, canonical
+params and resolved targets, requires all dependencies to have succeeded,
+and rejects unknown or out-of-plan params. The only late-bound caller
+parameter in the initial templates is the concrete PR number for a branch
+selector; the gateway resolves deploy and restart params from the plan and
+its outcomes. Nonmatching calls never fall through to a standalone mutation.
+
+Accept the request asynchronously; under the target and shared policy locks,
+at the actual start boundary recheck the approved window, effective digest,
+§4 reject rules, current catalog and resolved targets, dependencies and
+§12.3 evidence. A changed policy/template or target makes the plan `stale`.
+A just-busy host or incomplete checks can leave the step `waiting` without a
+claim. The audit writer commits the claim with the verification ID and an
+attempt ordinal, then acknowledges; only then may the executor start. The
+same `(plan_id, step_id, request_key)` and params return the existing request;
+changed params under the same key are rejected. Permit at most one outstanding
+request per step and serialize conflicting targets as in §6. A claim reserves
+one budget slot until its outcome. Only proven `not_started` releases the slot:
+for example, GitHub definitively refuses to merge (409 for a changed head or
+base, or 405 for a non-mergeable PR), or the broker proves the job never ran.
+A new request key can re-verify after such a refusal. `succeeded`, `failed`
+(including a non-zero exit that may have left partial changes), and
+`outcome_unknown` all spend the slot. Never claim twice for a request key or
+automatically retry a started mutation, even if it reports failure (§9).
+
+| Kind | Dispatch and outcome |
+|---|---|
+| `pr_merge` | Use the gateway's own repo-scoped GitHub App installation credential, with the equivalent of `gh pr merge <number> --repo <repo> --squash --match-head-commit <verified-head-sha>`; do not use `--admin` or enqueue a delayed auto-merge. The equivalent GitHub merge API must use `merge_method=squash` and the head `sha` precondition. Record the resulting squash SHA, never infer it from the PR head. Branch protection must continue to enforce required CI/review checks at GitHub's merge boundary. |
+| `deploy` | Queue the root-owned `gw-deploy` via the §6.2 broker before the claim. Use the lowercase SHA-256 hex of canonical JSON `[plan_id, step_id, request_key]` as the stable broker request ID. The helper wraps operator-owned `khonliang-deploy --ref <sha>` for the registered repo under §6.2's fetch/build/import/activate isolation; never run repo-supplied code as root. At `authorize_start`, verify and commit the claim linking the broker ID to the new `execution_id`; acknowledge only after commit. Reconcile by broker ID and record the activated SHA and result against the execution. |
+| `agent_restart` | In staging before cutover, call the bus lifecycle `POST /v1/install/{id}/restart` with the gateway's bus token through the protected interface, not an agent credential. Treat a transport error after dispatch as ambiguous, not a retry. At Phase 4 replace this interim path with the sole gateway/broker dispatch of §6.3 and §11 resolution 6; keep the installed-agent check and execution ID. |
+
+Audit every verification and outcome against `plan_id`, `step_id` and, for
+claims, `execution_id`, with filtered evidence and timestamps. On crash,
+replay only the audit spool, never a mutation. Reconcile deploy/broker jobs by
+request ID. For merge, use GitHub's merged PR and exact commit/action
+evidence; for lifecycle, use a terminal response or job record tied to this
+request, not an observation that the agent is now running. If attribution
+or completion cannot be proved, record `outcome_unknown`, block dependents
+and new conflicting writes, and ask Tim to reconcile (§8–§9).
+
+### 12.5 Plan decisions
+
+Use §5 and §11 resolution 2: authenticate Tim's operator UID via CLI peer
+credentials, or accept a reply in the original Mattermost thread from Tim's
+immutable verified user ID via the bridge-only socket. Bind a single-use
+token to that thread, plan ID, digest and window; validate and consume it in
+the decision transaction. Neither bus events nor omp-worker replies authorize
+a plan. Persist Tim's decision as the authenticated conditional approval
+record, including digest, window, actor, channel and filtered note. Execution
+uses that record as authority plus fresh gateway evidence, never just a
+notification, coordinator judgment or bearer token.
+
+Tim may `approve`, `reject`, or `narrow` an undecided plan. Narrowing in the
+first slice is removal of steps, not editing parameters: remove the selected
+steps and their transitive dependents; preserve the complete remaining step
+definitions and reject an empty result. The gateway previews the resulting
+canonical plan and digest. Tim confirms both the original and narrowed
+digests in one decision; atomically supersede the original, create a new
+plan ID with the inherited window deadline, and authorize only the narrower
+digest. No second prompt is needed for that narrower plan. An approved plan
+cannot be edited in place. If an approved deploy is parked after exhausting
+its drain budget, Tim may narrow it by dropping that deploy and its dependents.
+Accept this only when no removed step has a claim and all retained steps
+already succeeded. Link their existing outcomes through `narrowed_from` for
+status and audit, and mark the narrowed plan completed without new requests
+or execution budget; the original becomes superseded. A digest/window mismatch, expired
+approval, or replay cannot grant authority; log it without logging the
+token. Reject decisions are terminal. Only Tim can `revoke` a plan through
+the same trusted channels, targeting the effective plan ID and digest and
+the current window (even if it has expired). Serialize this terminal
+decision with claims: discard unclaimed requests, invalidate pending
+renewals and block all further claims and renewals. Do not interrupt
+already claimed executions; track their outcomes.
+
+### 12.6 Intermittent attention and renewal
+
+Submission returns immediately with a plan ID and `pending_approval`. Park
+only the next gated action and its dependent actions; implementation,
+review and unrelated work can continue. Send the initial approval message
+once, then batch still-pending items into one reminder digest (first due
+after 4 h, then daily by default; operator-configurable). Use persisted
+per-window reminder scheduling and deduplication. Omit decided or expired
+items from the approval reminder list; include deploy drain notices and their
+attempt counts separately in the same digest. No worker turn, client
+connection or dispatch slot is held waiting for Tim.
+
+Expose one-tap renewal for an expired or expiring window on unchanged,
+non-rejected, non-revoked, non-superseded work with steps still eligible to
+execute. Allow early renewal if the deploy step has exhausted its drain
+attempts. For plans only, this amends §11 resolution 5: after expiry Tim may
+re-approve the same digest without requiring a new proposal. The standalone
+proposal expiry rule is unchanged. The preview fixes a fresh absolute
+expiry (default 48 h, never more than seven days from window
+opening); Tim confirms the same plan ID and digest and the new deadline
+using an authenticated decision on a new window with a new token for chat.
+The previous window remains in effect until the new approval commits (or
+until it expires); switch authority atomically. A new window gets its own
+drain allowance but never resets a claim, execution budget, dependency
+outcome or old due reminder. Renewal
+requires current policy and target bindings; stale content must be drafted
+again. An action already dispatched is tracked to completion after expiry,
+but no new claim may be taken on the expired window.
+
+Recover canonical plans, decisions, windows, queued requests, claims,
+reminder deadlines and outcome spool from durable state. Reconnect the
+coordinator using the plan ID, not the old process or a transient event.
+Unclaimed work re-verifies after restart; claimed work only reconciles.
+
+### 12.7 History, precedent and standing approvals
+
+Record versioned templates, immutable plans, decisions with Tim's note,
+every step verification and its evidence, execution claims and outcomes.
+Precedent reads filtered summaries, never credentials or raw output. For a
+draft, match prior proposals by template name and at least one shared repo
+or tracker ref; rank by shared repo/ref count, then most recent decision,
+then plan ID. Return exact-version flags, shared refs/repos, counts and
+rates for approval, rejection and narrowing, step IDs most often removed
+(including dependent removals), and per-kind failed/claimed and
+unknown/claimed counts and rates. Decision denominators are distinct
+submitted plans with a first Tim decision; don't count renewals, revocations,
+pending plans, or a narrowed child as a second decision. Execution denominators are
+claims, including `not_started` and in-flight claims; report those counts
+separately and return null rates for a zero denominator. Use visible history
+only (proposer uid or Tim), with aggregate or redacted evidence summaries
+and no per-plan details outside that access rule.
+
+For promotion, group by template version and an operator-defined typed
+parameter pattern (exact matches on repos, target and agent allowlist, and
+the approved PR branch namespace or PR number; tracker IDs and display text
+are not execution selectors). After N distinct plans (default 5) matching
+that pattern are approved by Tim unchanged and all their steps finish
+successfully, with no failures or unresolved outcomes in the matching
+history, suggest the bounded rule to Tim. Rejections and narrowing in that
+history must be visible in the suggestion. Suggestions are not permissions.
+Only Tim can enable a standing approval by changing operator-owned policy.
+It produces a plan-scoped decision with `actor=policy:<rule>` and the policy
+version, bounded by the same window and execution limits. It never renews
+itself, bypasses §4 or §12.3, or escapes audit.
+
+### 12.8 SQL, client API and coordinator integration
+
+Extend the §8 audit writer's SQLite schema; it alone writes these tables.
+Times are UTC Unix seconds; canonical and filtered JSON follow §7 and
+§12.2. Immutable rows and their relationships are checked in writer
+transactions with foreign keys enabled.
+
+```sql
+CREATE TABLE audit_chain (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  entry_kind TEXT NOT NULL CHECK (entry_kind IN ('transition','plan_event','plan_template')),
+  record_hash TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL
+);
+CREATE TABLE plan_templates (
+  name TEXT NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL,
+  spec_json TEXT NOT NULL, loaded_at REAL NOT NULL,
+  PRIMARY KEY (name, version)
+);
+CREATE TABLE plans (
+  plan_id TEXT PRIMARY KEY, plan_digest TEXT NOT NULL,
+  template_name TEXT NOT NULL, template_version INTEGER NOT NULL,
+  policy_version TEXT NOT NULL, canonical_json TEXT NOT NULL,
+  proposer_uid INTEGER NOT NULL, submit_key TEXT NOT NULL,
+  created_at REAL NOT NULL, narrowed_from TEXT REFERENCES plans(plan_id),
+  FOREIGN KEY (template_name, template_version) REFERENCES plan_templates(name, version),
+  UNIQUE (proposer_uid, submit_key)
+);
+CREATE TABLE plan_steps (
+  plan_id TEXT NOT NULL REFERENCES plans(plan_id), step_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('pr_merge','deploy','agent_restart')),
+  max_executions INTEGER NOT NULL CHECK (max_executions > 0),
+  PRIMARY KEY (plan_id, step_id)
+);
+CREATE TABLE plan_windows (
+  plan_id TEXT NOT NULL REFERENCES plans(plan_id), window_no INTEGER NOT NULL,
+  opened_at REAL NOT NULL, expires_at REAL NOT NULL,
+  CHECK (expires_at > opened_at AND expires_at <= opened_at + 604800),
+  PRIMARY KEY (plan_id, window_no)
+);
+CREATE TABLE plan_decisions (
+  decision_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL,
+  window_no INTEGER NOT NULL, plan_digest TEXT NOT NULL, at REAL NOT NULL,
+  decision TEXT NOT NULL CHECK (decision IN ('approve','reject','narrow','renew','standing','revoke')),
+  actor TEXT NOT NULL, channel TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+  effective_plan_id TEXT REFERENCES plans(plan_id), effective_digest TEXT,
+  FOREIGN KEY (plan_id, window_no) REFERENCES plan_windows(plan_id, window_no)
+);
+CREATE UNIQUE INDEX plan_window_decision ON plan_decisions(plan_id, window_no)
+  WHERE decision NOT IN ('revoke','narrow');
+CREATE UNIQUE INDEX plan_revocation ON plan_decisions(plan_id)
+  WHERE decision = 'revoke';
+CREATE UNIQUE INDEX plan_supersession ON plan_decisions(plan_id)
+  WHERE decision = 'narrow';
+CREATE TABLE plan_step_requests (
+  plan_id TEXT NOT NULL, step_id TEXT NOT NULL, request_key TEXT NOT NULL,
+  requester_uid INTEGER NOT NULL, requested_at REAL NOT NULL, params_json TEXT NOT NULL,
+  PRIMARY KEY (plan_id, step_id, request_key),
+  FOREIGN KEY (plan_id, step_id) REFERENCES plan_steps(plan_id, step_id)
+);
+CREATE TABLE plan_step_verifications (
+  verification_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, step_id TEXT NOT NULL,
+  request_key TEXT NOT NULL, at REAL NOT NULL,
+  result TEXT NOT NULL CHECK (result IN ('pass','waiting','denied')),
+  evidence_json TEXT NOT NULL,
+  FOREIGN KEY (plan_id, step_id, request_key)
+    REFERENCES plan_step_requests(plan_id, step_id, request_key)
+);
+CREATE TABLE plan_executions (
+  execution_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, step_id TEXT NOT NULL,
+  request_key TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK (ordinal > 0),
+  claimed_at REAL NOT NULL, decision_id TEXT NOT NULL REFERENCES plan_decisions(decision_id),
+  verification_id TEXT NOT NULL UNIQUE REFERENCES plan_step_verifications(verification_id),
+  broker_request_id TEXT UNIQUE,              -- set for a broker job at claim
+  FOREIGN KEY (plan_id, step_id, request_key)
+    REFERENCES plan_step_requests(plan_id, step_id, request_key),
+  UNIQUE (plan_id, step_id, request_key), UNIQUE (plan_id, step_id, ordinal)
+);
+CREATE TABLE plan_execution_outcomes (
+  execution_id TEXT PRIMARY KEY REFERENCES plan_executions(execution_id),
+  at REAL NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('succeeded','failed','not_started','outcome_unknown')),
+  result_json TEXT NOT NULL
+);
+CREATE TABLE plan_events (
+  seq INTEGER PRIMARY KEY REFERENCES audit_chain(seq),
+  plan_id TEXT NOT NULL REFERENCES plans(plan_id),
+  step_id TEXT, at REAL NOT NULL, event TEXT NOT NULL, actor TEXT NOT NULL,
+  detail_json TEXT NOT NULL,
+  FOREIGN KEY (plan_id, step_id) REFERENCES plan_steps(plan_id, step_id)
+);
+```
+
+`audit_chain` is the single sequence allocator and hash chain for §8 and
+plans. Allocate a global `seq` in the same writer transaction as each
+proposal transition, catalog registration or plan event. Write the
+corresponding `transitions.seq` or `plan_events.seq` explicitly from that
+allocation. Canonicalize the typed audit record and hash it into `record_hash`;
+plan events include hashes of all immutable rows they record in `detail_json`.
+Compute each new chain hash as SHA-256 of canonical JSON
+`[seq, entry_kind, record_hash, prev_hash]`, where `prev_hash` is the previous
+global entry's hash (64 zeroes at genesis). New proposal transitions mirror
+the global entry's `prev_hash` and `hash` in their existing columns. If
+legacy proposal transitions already exist, backfill their existing global
+sequence and chain hashes unchanged, retain their legacy verification
+format through the migration's last legacy sequence, and append with the
+new format from the next sequence. Anchor only the global head (instance ID,
+latest `audit_chain.seq`, hash) at all §8 and §11 resolution 10 destinations.
+
+Append a plan event in the same transaction as each submission, decision,
+verification, claim, outcome or reminder scheduling change. Store queryable
+current state as a projection of events, never as the only record. The
+writer checks digest and window matches (including the effective digest for
+a narrowed decision), that the verification belongs to the same request and
+passed, that policy and window are current and the plan has not been revoked,
+and that successful dependencies belong to this plan. Before committing a
+claim, require the sum of spent slots and unresolved claim reservations to
+be below `max_executions`; attempt ordinals count every claim for audit and
+are never reclaimed.
+Window opening, supersession, single-use token consumption and reminder
+deduplication are durable; manage tokens in private state and never include
+their values in notices other than the approval prompt, in audit or in
+events. At submit, reuse a `submit_key` only for the same proposer and
+digest; a mismatch is an error.
+
+CLI commands are under `khonliang-gateway`; JSON bodies are supplied through
+stdin with `--json -`. MCP uses the same request/response fields and connects
+as the caller to the gateway UDS.
+
+| CLI | MCP tool | Input → output |
+|---|---|---|
+| `plan templates` | `plan_templates` | `{}` → active template names, versions, digests, slot schemas and step definitions |
+| `plan draft --json -` | `plan_draft` | `{template, template_version, slots, title, direction_summary}` → normalized canonical content, `plan_digest`, validation diagnostics or error; no authority or execution |
+| `plan submit --json -` | `plan_submit` | `{draft, plan_digest, submit_key}` → `{plan_id, plan_digest, state, expires_at}`; independently instantiate and reject a stale digest |
+| `plan status <plan_id>` | `plan_status` | `{plan_id}` → plan ID, digest, current window/deadline, decision, plan/step states, request and execution IDs, filtered evidence/outcomes and effective plan ID if narrowed; proposer uid or Tim only |
+| `plan execute <plan_id> <step_id> --json -` | `plan_execute_step` | `{plan_id, step_id, params, request_key}` → `{plan_id, step_id, request_key, state, execution_id?}`; async, no fallback |
+| `plan precedent --json -` | `plan_precedent` | `{draft, limit?, cursor?}` (default 10, max 50/page) → ranked visible matches, next cursor, counts/rates over the full visible match set, removed steps and any visible promotion suggestion |
+
+Operator-only `plan decide <plan_id> <window_no> <plan_digest>
+<approve|reject|narrow|renew|revoke> --json -` takes `note` and, for narrowing,
+`drop_steps` and `effective_digest`; for renewal, it confirms the proposed
+window and `expires_at`. `plan preview <plan_id> <narrow|renew> --json -`
+prepares that digest or new window for the operator to confirm. The bridge
+uses the same decisions through its restricted socket (§12.5), not MCP.
+
+Publish only `{plan_id, step_id?, kind, state}` on `gateway.events` and
+`gateway.plan.<plan_id>` after audit commits. Plan states include
+`pending_approval`, `approved`, `rejected`, `revoked`, `superseded`,
+`expired`, `stale`, and `completed`; step states include `pending`, `waiting`,
+`executing` and the outcome states above. `completed` requires at least one
+successful execution for each retained step. Events carry no params,
+evidence, notes, digests or tokens; they are wakeups, never authority.
+
+The omp coordinator drafts from FR/milestone direction, checks precedent
+before choosing scope, submits once per digest, and stores the plan/step IDs
+with its work record. It keeps working on implementation, independent
+review and unrelated tasks. On a bus wakeup or periodic reconciliation it
+reads status, follows the effective plan ID for a narrowed decision, and
+requests ready steps using stable request keys. Missing events are harmless.
+Dependency successes come from the gateway, not agent messages.
+
+### 12.9 First slice and enforcement
+
+Implement this first slice in `tolldog/khonliang-gateway` (§11 resolution 1):
+catalog, plans, decision channels, audit, and `pr_merge`, `deploy` and
+`agent_restart`. Use GitHub Actions results as the merge evidence; local
+worker checks do not satisfy the gateway. Exercise this workflow in staging
+before it is binding. The §10 Phase 4 cutover and §11 resolution 6 must
+revoke agent sudo/direct deploy paths and write access to policy, helpers,
+units and launch specs, separate runtime identities/state, and remove bus
+lifecycle mutators from both TCP and UDS in favor of broker dispatch.
+
+Before enrolling a repo in `pr_merge` plans, require at least one GitHub
+Actions workflow configured as required for merges to `main` and pin its
+workflow ID in operator policy. For enrolled repos, protect `main` so only
+the gateway GitHub App can merge, require CI and review without granting the
+App a bypass, and remove merge permissions from agent credentials and
+alternative automation.
+Keep operator break-glass changes outside the agent path and audit them
+as §1 operator changes. Cutover acceptance additionally checks that an
+agent cannot directly merge, deploy or restart a managed agent; that an
+out-of-plan or unverified request does not mutate; and that a matching
+approved request produces one side effect and a linked verification,
+claim and outcome even when the client retries.
