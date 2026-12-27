@@ -881,9 +881,16 @@ any canonical content requires approval of a new digest, not a renewal.
   finish without preemption, then verify the dispatcher queue is empty,
   no dispatcher work is active and no OMP worker is mid-turn. Work arriving
   during the drain stays outside the host's admitted queue. On drain timeout
-  (operator-configured, default 30 min), release the barrier, notify Tim in
-  the digest and retry later with backoff while the plan is still eligible;
-  no execution has been claimed. Release the barrier promptly if the plan
+  (operator-configured, default 30 min), release the barrier and retry later
+  with backoff while the plan is eligible and has drain attempts left. Before
+  holding admissions, the audit writer records each drain start in a plan
+  event with its window number and attempt ordinal. Cap starts per plan
+  window (operator-configured, default 3); changing the request key or
+  restarting the gateway does not reset the count. Include attempts used,
+  the cap and whether the step is parked in Tim's reminder digest. After
+  the final timeout, park the step and its dependents until Tim renews
+  the window or narrows the plan to remove the parked work (§12.5–12.6).
+  No execution slot has been claimed. Release the barrier promptly if the plan
   becomes ineligible. Once idle, hold the barrier through activation;
   record ownership against the durable broker request and recover its state
   before resuming admissions. Missing host telemetry is not idleness. The
@@ -916,13 +923,13 @@ attempt ordinal, then acknowledges; only then may the executor start. The
 same `(plan_id, step_id, request_key)` and params return the existing request;
 changed params under the same key are rejected. Permit at most one outstanding
 request per step and serialize conflicting targets as in §6. A claim reserves
-one budget slot until its outcome; only `succeeded` and `outcome_unknown`
-spend it. A definitive `failed` or proven `not_started` releases it. A GitHub
-refusal that proves nothing was merged (e.g. a 409 for a changed head or base)
-is `not_started`; a new request key can re-verify against the current PR.
-An ambiguous dispatch or an unconfirmed partial effect is `outcome_unknown`,
-not a released slot. Never claim a second execution for a request key or
-automatically replay a claimed mutation.
+one budget slot until its outcome. Only proven `not_started` releases the slot:
+for example, GitHub definitively refuses to merge (409 for a changed head or
+base, or 405 for a non-mergeable PR), or the broker proves the job never ran.
+A new request key can re-verify after such a refusal. `succeeded`, `failed`
+(including a non-zero exit that may have left partial changes), and
+`outcome_unknown` all spend the slot. Never claim twice for a request key or
+automatically retry a started mutation, even if it reports failure (§9).
 
 | Kind | Dispatch and outcome |
 |---|---|
@@ -958,8 +965,13 @@ definitions and reject an empty result. The gateway previews the resulting
 canonical plan and digest. Tim confirms both the original and narrowed
 digests in one decision; atomically supersede the original, create a new
 plan ID with the inherited window deadline, and authorize only the narrower
-digest. No second prompt is needed for that narrower plan. An already
-approved plan cannot be edited in place. A digest/window mismatch, expired
+digest. No second prompt is needed for that narrower plan. An approved plan
+cannot be edited in place. If an approved deploy is parked after exhausting
+its drain budget, Tim may narrow it by dropping that deploy and its dependents.
+Accept this only when no removed step has a claim and all retained steps
+already succeeded. Link their existing outcomes through `narrowed_from` for
+status and audit, and mark the narrowed plan completed without new requests
+or execution budget; the original becomes superseded. A digest/window mismatch, expired
 approval, or replay cannot grant authority; log it without logging the
 token. Reject decisions are terminal. Only Tim can `revoke` a plan through
 the same trusted channels, targeting the effective plan ID and digest and
@@ -975,21 +987,24 @@ only the next gated action and its dependent actions; implementation,
 review and unrelated work can continue. Send the initial approval message
 once, then batch still-pending items into one reminder digest (first due
 after 4 h, then daily by default; operator-configurable). Use persisted
-per-window reminder scheduling and deduplication, and omit decided or
-expired items. No worker turn, client connection or dispatch slot is held
-waiting for Tim.
+per-window reminder scheduling and deduplication. Omit decided or expired
+items from the approval reminder list; include deploy drain notices and their
+attempt counts separately in the same digest. No worker turn, client
+connection or dispatch slot is held waiting for Tim.
 
 Expose one-tap renewal for an expired or expiring window on unchanged,
 non-rejected, non-revoked, non-superseded work with steps still eligible to
-execute. For plans only, this amends §11 resolution 5: after expiry Tim may
+execute. Allow early renewal if the deploy step has exhausted its drain
+attempts. For plans only, this amends §11 resolution 5: after expiry Tim may
 re-approve the same digest without requiring a new proposal. The standalone
 proposal expiry rule is unchanged. The preview fixes a fresh absolute
 expiry (default 48 h, never more than seven days from window
 opening); Tim confirms the same plan ID and digest and the new deadline
 using an authenticated decision on a new window with a new token for chat.
 The previous window remains in effect until the new approval commits (or
-until it expires); switch authority atomically. Renewal never resets a
-claim, execution budget, dependency outcome or old due reminder. It
+until it expires); switch authority atomically. A new window gets its own
+drain allowance but never resets a claim, execution budget, dependency
+outcome or old due reminder. Renewal
 requires current policy and target bindings; stale content must be drafted
 again. An action already dispatched is tracked to completion after expiry,
 but no new claim may be taken on the expired window.
@@ -1078,9 +1093,11 @@ CREATE TABLE plan_decisions (
   FOREIGN KEY (plan_id, window_no) REFERENCES plan_windows(plan_id, window_no)
 );
 CREATE UNIQUE INDEX plan_window_decision ON plan_decisions(plan_id, window_no)
-  WHERE decision <> 'revoke';
+  WHERE decision NOT IN ('revoke','narrow');
 CREATE UNIQUE INDEX plan_revocation ON plan_decisions(plan_id)
   WHERE decision = 'revoke';
+CREATE UNIQUE INDEX plan_supersession ON plan_decisions(plan_id)
+  WHERE decision = 'narrow';
 CREATE TABLE plan_step_requests (
   plan_id TEXT NOT NULL, step_id TEXT NOT NULL, request_key TEXT NOT NULL,
   requester_uid INTEGER NOT NULL, requested_at REAL NOT NULL, params_json TEXT NOT NULL,
