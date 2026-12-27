@@ -254,21 +254,24 @@ for production authority before then. Accepted approval paths:
    Mattermost `create_at`, then post ID order. Do not process a partial poll.
    An eligible root is a recorded, unedited top-level post that still exists
    in the configured channel and was authored by the configured gateway bot.
-   Ignore the bot's own acknowledgments and state updates. A decision reply
-   must be in that same channel with `root_id` equal to the eligible root's
-   post ID, created strictly after that root, not edited or deleted, and have
-   an API `user_id` equal to Tim's immutable configured ID. Require an empty
-   `type` and reject posts with any of `props.from_webhook`, `props.from_bot`,
-   `props.from_plugin`, `props.override_username` or `props.override_icon_url`
-   present, even if false or empty. Automation can post under its creator's
+   Ignore the bot's own acknowledgments and state updates. Skip replies
+   whose API `user_id` does not equal Tim's immutable configured ID: record
+   diagnostics only (no reply text), with no decision outcome or bot response.
+   A decision reply must be in that same channel, have `root_id` equal to the
+   eligible root's post ID, be created strictly after that root, and not be
+   edited or deleted. Require an empty `type` and reject posts with any of
+   `props.from_webhook`, `props.from_bot`, `props.from_plugin`,
+   `props.from_oauth_app`, `props.override_username`,
+   `props.override_icon_url` or `props.override_icon_emoji` present, even if
+   false or empty. Automation can post under its creator's
    user ID; matching the ID alone is insufficient. Mattermost's authentication
    of a qualifying post is the proof; visible names, mentions and quoted IDs
    are not authority. Use the persisted root binding for the proposal or plan
    ID, window and digest (§12.5). Durably record `applied` or `rejected:<rule>`
-   for each processed reply to an eligible root (§12.8). Never re-evaluate a
-   processed ID, including rejected replies. Answer once in-thread after
-   commit, with a safe rule-specific reason on rejection. No callback or token
-   is involved.
+   for each of Tim's processed replies to an eligible root (§12.8). Never
+   re-evaluate a processed ID, including rejected replies. Answer once
+   in-thread after commit, with a safe rule-specific reason on rejection.
+   No callback or token is involved.
 
 For a standalone proposal, the complete reply is `approve` or `reject` with
 an optional `: note` suffix on `reject`. CLI approval names the digest
@@ -696,7 +699,8 @@ output is capped in `detail_json`.
    permission to create tokens for others from both agent bots and the
    gateway bot. Remove Tim-owned incoming/outgoing webhooks and slash
    commands that can post to the approval channel, or lock them to other
-   channels.
+   channels. Inventory OAuth apps Tim has authorized and revoke any grant
+   that lets an app post to the approval channel as Tim.
    **Acceptance check**, run once after Phase 4:
    - an agent's direct write to a gateway-managed config file fails;
    - an unapproved `config_edit` proposal does not change the file;
@@ -716,9 +720,10 @@ output is capped in `detail_json`.
      post-copying plugins are enabled and neither agent bots nor the gateway
      bot has `system_admin`, `manage_others_bots` or permission to create
      tokens for others. Inventory Tim's incoming/outgoing webhooks and slash
-     commands and confirm that none can post to the approval channel, or that
-     they are channel-locked elsewhere. A normal Tim reply can authorize the
-     recorded decision; a reply marked as automated cannot;
+     commands and the OAuth apps Tim has authorized. Confirm that none can
+     post as Tim to the approval channel. A normal Tim reply can authorize
+     the recorded decision; a reply marked as automated cannot, and a reply
+     from anyone else does not elicit a bot response;
    - an inventory of privileged routes agents can still call is done, and
      each is disabled or operator-only. It includes the bus webhook mutators,
      which use stored tokens behind unauthenticated bus routes when enabled.
@@ -1285,8 +1290,8 @@ Register a prompt only after Mattermost returns its bot-authored root post ID;
 an unrecorded root cannot authorize anything. The writer checks that the
 prompt's digest matches the immutable proposal or plan row, and that the
 reply and any resulting decision belong to the exact target and purpose.
-For every processed reply to an eligible root, insert into
-`consumed_chat_posts` with a `chat_reply` audit-chain entry and a pending
+For each processed reply to an eligible root with Tim's API user ID,
+insert into `consumed_chat_posts` with a `chat_reply` audit-chain entry and a pending
 response in one writer transaction. For `applied`, also commit the plan
 decision or proposal transition in that transaction; use
 `mattermost:<tim-user-id>/<post_id>` for its actor. Otherwise record
