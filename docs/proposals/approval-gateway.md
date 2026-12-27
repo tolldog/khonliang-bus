@@ -708,3 +708,65 @@ and file ownership on prod. Agents write it up and do not execute it.
    per-agent client credentials?
 10. **Audit anchoring**: is publishing the hash-chain head to the bus plus the
     daily digest enough, or should the chain head go somewhere off-host?
+
+### Proposed resolutions (pending Tim's approval)
+
+1. **Repo placement**: Put the gateway, broker, audit writer and client in
+   `tolldog/khonliang-gateway`, with an operator-only deploy path separate from
+   the bus. Rationale: deploying the bus must not change gateway enforcement.
+2. **Approver identity**: Make Tim the sole approver: allow only his operator
+   Unix UID on the CLI socket and bind the immutable Mattermost user ID of
+   `tolldog` in operator-owned notify-bridge config. Accept chat decisions
+   only as replies in the original proposal thread, from that verified
+   sender, over the bridge-only socket with the proposal ID, matching digest
+   and single-use token; audit both paths and never accept omp-worker answers.
+   Rationale: Tim can decide where he already works without trusting an agent
+   or a display name.
+3. **Known-value redaction**: Disable `known-values` by default; do not load
+   live secrets into the gateway. Require deny-by-default safe-field
+   allowlists for credential-bearing sources and disable sources without one.
+   Rationale: The gateway can drop unsafe output without acquiring the keys.
+4. **Auto-approve scope**: Start with filtered allowlisted reads, declared
+   non-mutating dry-runs and §6.3's narrowly preauthorized supervisor/lazy
+   lifecycle actions; add only restarts of explicitly allowlisted non-core
+   staging agents, never `start` or `stop` at agent discretion. Require Tim
+   for other production mutations, irreversible changes, merges and deploys;
+   secret access or changes stay operator-only. Audit every decision and
+   execution, including automatic ones. Rationale: Routine work proceeds
+   without a prompt while consequential changes stay under Tim's control.
+5. **Expiry default**: Keep the 48-hour default from submission, with no
+   overrides initially; approval does not extend it, and work that has not
+   started by expiry needs a new proposal. Rationale: Tim has time to respond
+   asynchronously without leaving indefinite authority in the queue.
+6. **Phase 4**: Tim runs one scheduled prod cutover after Phases 1–3 pass in
+   staging; agents prepare the runbook and rollback checklist. Ship the
+   bus-lib and deploy client changes before #67, treating its lifecycle
+   token as interim hardening only. At cutover, remove the lifecycle
+   mutators from both TCP and UDS, make the gateway/broker the sole dispatch
+   path, and complete the §10 access revocations and acceptance checks before
+   calling enforcement live. Rationale: #67 closes the unauthenticated
+   routes in `bug_khonliang-bus_bd5d7d30` but does not exclude agents that
+   share the bus UID.
+7. **DB reset catalog**: Start with one entry, `reset_failed_entries`, scoped
+   to one operator-registered DB and table and a bounded list of explicit
+   entry IDs still in `FAILED` state. Leave the entry disabled until Tim
+   pins the DB, table and retry state in the catalog; dry-run returns only a
+   count, and apply requires Tim, a backup and one transaction.
+   Rationale: Routine recovery is bounded and reviewable without exposing
+   arbitrary SQL or guessing the production schema.
+8. **TabbyAPI**: Default `secret_paths` to TabbyAPI's `api_tokens.yml` under
+   its operator-configured working directory; Tim pins the resolved absolute
+   path from the service configuration without opening the token file. Set
+   [`logging.log_auth_keys: false`](https://github.com/theroyallab/tabbyAPI/blob/main/config_sample.yml)
+   and retain the §7 `allowlist` profile. Rationale: Suppressing keys at the
+   source and filtering output protect against different failure modes.
+9. **Per-agent identity**: Assign each managed agent its own operator-managed
+   Unix UID in Phase 4 and bind its installed agent ID to that UID in the
+   root-owned launch catalog; keep `khonliang-bus` separate and do not issue
+   per-agent credentials. Rationale: Peer credentials then identify agents
+   without shared-UID impersonation or another set of secrets to rotate.
+10. **Audit anchoring**: In addition to the bus and daily digest, publish the
+    audit instance ID, latest sequence number and chain head hourly to an
+    off-host append-only store controlled by Tim; alert Tim after two missed
+    hourly anchors and send no proposal content. Rationale: A separate
+    retention boundary makes prod-local history rewrites detectable.
