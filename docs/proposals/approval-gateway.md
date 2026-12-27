@@ -842,6 +842,9 @@ and file ownership on prod. Agents write it up and do not execute it.
     hourly anchors and send no proposal content. Rationale: A separate
     retention boundary makes prod-local history rewrites detectable.
 
+- Worker follow-up ([omp #40](https://github.com/tolldog/khonliang-omp/pull/40)): Expired unsupervised questions now report the worker as blocked.
+- Worker merge scope ([omp #43](https://github.com/tolldog/khonliang-omp/pull/43)): Only `git merge --no-edit origin/main`, `git merge --ff-only origin/main` and `git merge --abort` are allowed.
+
 ## 12. Plans, approval templates and precedent
 
 A plan authorizes follow-through on a direction Tim has reviewed, not a new
@@ -929,10 +932,16 @@ any canonical content requires approval of a new digest, not a renewal.
   `APPROVED`, `CHANGES_REQUESTED` or `DISMISSED` review for each reviewer
   (ordered by submission time, then review ID), and ignore comments and
   pending reviews. No reviewer may have an outstanding `CHANGES_REQUESTED`,
-  even from an older head. At least one surviving `APPROVED` must have the
-  current head as its review commit and be by an operator-allowlisted
-  independent reviewer whose user ID differs from the PR author's. Require
-  GitHub to report the PR mergeable. Re-read the PR at dispatch and require
+  even from an older head. For `independent_review`
+  (`fr_khonliang-bus_656553f3`), require a surviving GitHub `APPROVED` review
+  by `khonliang-reviewer[bot]` (GitHub App ID `6423444`, user ID `374437404`)
+  on the exact current PR head SHA. The bot approves only when enabled by
+  config, the review is complete, and all findings are nit severity or
+  lower. It pins `commit_id` to the reviewed head, rechecks the head before
+  submitting approval, and never approves its own PRs
+  ([khonliang-reviewer #87](https://github.com/tolldog/khonliang-reviewer/pull/87)).
+  Codex, Copilot and human `COMMENTED` reviews do not count. Require GitHub
+  to report the PR mergeable. Re-read the PR at dispatch and require
   the same head, base, selector match and mergeable state; pass that verified
   head as a server-enforced compare-and-merge guard (§12.4). Missing,
   ambiguous or unavailable evidence fails closed.
@@ -1142,6 +1151,40 @@ Only Tim can enable a standing approval by changing operator-owned policy.
 It produces a plan-scoped decision with `actor=policy:<rule>` and the policy
 version, bounded by the same window and execution limits. It never renews
 itself, bypasses §4 or §12.3, or escapes audit.
+
+Example standing rule for feature-branch PRs:
+
+```yaml
+standing_rules:
+  - rule_id: benchmark-feature-delivery
+    template: pr-delivery-deploy
+    version: 1
+    repos: [khonliang-benchmark]
+    pr_selector: {repo: khonliang-benchmark, head_pattern: "feat/*"}
+    deploy_target: tolltop-ai
+    agents: [benchmark-primary]
+```
+
+The rule matches `feat/*` PRs in `khonliang-benchmark` targeting `main`.
+The gateway must still verify CI, independent review and mergeability at
+merge execution, and verify each later step's own conditions before it
+runs. Tim approves the standing rule itself through a plan before enabling
+it in policy.
+
+### Steward boundary
+
+For `fr_khonliang-bus_ae4bf6b2`, verified decisions and authenticated answers
+are already in place: [omp #44](https://github.com/tolldog/khonliang-omp/pull/44)
+verifies Mattermost thread replies through the REST API, and the steward
+learns only from verified answers. This does not make the bridge an
+approval path for the gateway (§5).
+
+- Root-owned gateway policy is the single source of standing rules. The
+  steward may propose a standing rule only as a plan for Tim to approve.
+  It never writes standing rules.
+- In Phase 4, put steward `set_mode` and feedback behind gateway authentication.
+- Keep the steward at `max_mode: shadow` until the Phase 4 UID split:
+  same-UID tampering and bus impersonation remain possible before it.
 
 ### 12.8 SQL, client API and coordinator integration
 
@@ -1384,7 +1427,9 @@ Actions workflow configured as required for merges to `main` and pin its
 workflow ID in operator policy. For enrolled repos, protect `main` so only
 the gateway GitHub App can merge, require CI and review without granting the
 App a bypass, and remove merge permissions from agent credentials and
-alternative automation.
+alternative automation. The private repos have no branch protection today,
+so the gateway's merge gate is advisory until the Phase 4 GitHub rulesets
+enforce it.
 Keep operator break-glass changes outside the agent path and audit them
 as §1 operator changes. Cutover acceptance additionally checks that an
 agent cannot directly merge, deploy or restart a managed agent; that an
