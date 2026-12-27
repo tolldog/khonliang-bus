@@ -14,7 +14,9 @@ dependencies = [
 [project.optional-dependencies]
 test = ["pytest>=8.0", "pytest-asyncio>=0.24", "httpx>=0.28"]
 agents = ["khonliang-bus-lib"]  # for running agents alongside the server
-mcp = ["mcp>=1.0.0"]
+# mcp.server.fastmcp first shipped in 1.2.0; mcp 2.x renamed FastMCP, so the
+# adapter is v1-only until it is ported.
+mcp = ["mcp>=1.2.0,<2"]
 dev = ["build>=1.2"]
 
 [project.scripts]
