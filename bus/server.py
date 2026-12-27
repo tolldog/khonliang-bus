@@ -446,7 +446,8 @@ class BusServer:
         # (fr_khonliang-bus_aa5b25cf). Counter arithmetic is atomic under asyncio.
         self._lifespan_count = 0
         # Lazy agents an operator explicitly stopped: suppressed from cold-start
-        # relaunch until a manual start or a fresh registration, so stop_agent's
+        # relaunch until a manual start_agent (a registration does NOT lift it:
+        # /v1/register is unauthenticated, bug_khonliang-bus_7fea2171), so stop_agent's
         # "intentionally down" contract holds for lazy agents too (else the next
         # skill call would immediately re-wake a maintenance-stopped worker).
         self._lazy_suppressed: set[str] = set()
@@ -652,9 +653,11 @@ class BusServer:
         action (``start_agent`` on spawn success / ``_stop_process`` on stop).
         """
         self._autostart_failures.pop(agent_id, None)
-        # A fresh registration means the agent is up — clear any lazy-stop
-        # suppression so future cold calls can relaunch it again.
-        self._lazy_suppressed.discard(agent_id)
+        # Deliberately does NOT clear ``_lazy_suppressed``: /v1/register is
+        # unauthenticated, so letting a registration lift an operator's explicit
+        # stop would let any peer register+deregister the id and have the next
+        # public skill call cold-start it (bug_khonliang-bus_7fea2171). Only an
+        # explicit start_agent (or uninstall) lifts the suppression.
 
 
     def supervise_once(self) -> dict:
@@ -1259,6 +1262,9 @@ class BusServer:
         # dog_8b70cbe3). To force a restart of a live-but-degraded agent, use
         # restart_agent (stop + start).
         if reg and self._derive_live_status(reg) != "dead":
+            # Explicit operator start still lifts lazy-stop suppression, even
+            # when the agent is already up (e.g. launched out-of-band).
+            self._lazy_suppressed.discard(agent_id)
             return {"id": agent_id, "status": "already_running"}
         result = self._start_process(installed)
         # On a successful SPAWN, reset only the backoff budget so the operator's
@@ -1290,7 +1296,8 @@ class BusServer:
         # only when the replacement actually registers).
         self._autostart_failures.pop(agent_id, None)
         # Explicit stop of a lazy agent = keep it down: suppress cold-start
-        # relaunch until a manual start / re-register (fr_khonliang-bus_c81f7ab5).
+        # relaunch until a manual start_agent (fr_khonliang-bus_c81f7ab5); a
+        # registration alone does not lift it (bug_khonliang-bus_7fea2171).
         if agent_id in self._lazy_config:
             self._lazy_suppressed.add(agent_id)
         self.db.deregister_agent(agent_id)

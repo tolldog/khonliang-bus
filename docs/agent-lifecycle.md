@@ -45,8 +45,9 @@ lazy_launch_timeout_s: 30         # wait-for-register budget on a cold launch
   `cataloged_dead`) so callers know its skills are available on demand.
 
 An explicit `stop_agent` on a lazy agent keeps it down (suppresses cold-start
-relaunch) until a manual start or a fresh registration; uninstall clears that
-suppression.
+relaunch) until a manual `start_agent`; uninstall also clears that suppression.
+A registration alone does not lift it (`/v1/register` is unauthenticated), so a
+peer cannot register + deregister the id to get a stopped agent relaunched.
 
 **Not yet shipped (Phase 2 — lazy lifecycle + concurrency):**
 - `idle_shutdown_s` (stop after N seconds idle, draining in-flight calls) and a
