@@ -488,7 +488,7 @@ async def test_agent_type_relaunches_stale_self_registration(tmp_path, monkeypat
 
 async def test_explicit_stop_suppresses_lazy_relaunch(tmp_path, monkeypatch):
     """stop_agent on a lazy agent honors 'stay down' — the next skill call does
-    NOT cold-start it; a manual start (or re-register) clears the suppression."""
+    NOT cold-start it; only a manual start clears the suppression."""
     bus = _bus(tmp_path, lazy_eligible=["a"])
     _install(bus.db, "a")
 
@@ -506,8 +506,61 @@ async def test_explicit_stop_suppresses_lazy_relaunch(tmp_path, monkeypatch):
     assert launched == []                        # not re-woken
     assert "no healthy agent" in result["error"]
 
-    # A fresh registration clears suppression → future cold calls relaunch again.
-    bus._drop_autostart_failure("a")
+    # An explicit start clears suppression → future cold calls relaunch again.
+    _patch_launch(bus, register=False)
+    assert bus.start_agent("a")["status"] == "started"
+    assert "a" not in bus._lazy_suppressed
+
+
+async def test_unauthenticated_register_does_not_lift_stop_suppression(tmp_path, monkeypatch):
+    """bug_khonliang-bus_7fea2171: stop → POST /v1/register → POST /v1/deregister
+    must NOT let the next skill call cold-start the operator-stopped agent."""
+    from fastapi.testclient import TestClient
+
+    import bus.server as server_mod
+
+    created: list[BusServer] = []
+
+    class _CapturingBus(BusServer):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            created.append(self)
+
+    monkeypatch.setattr(server_mod, "BusServer", _CapturingBus)
+    client = TestClient(server_mod.create_app(
+        db_path=str(tmp_path / "bus.db"),
+        config={"bus_url": "http://localhost:9999", "lazy_eligible": ["a"]},
+    ))
+    bus = created[0]
+    _install(bus.db, "a")
+    launched: list[str] = []
+
+    async def _fake_lazy(agent_id):
+        launched.append(agent_id)
+        return {}
+    monkeypatch.setattr(bus, "_lazy_launch", _fake_lazy)
+
+    bus.stop_agent("a")
+    assert client.post("/v1/register", json={
+        "id": "a", "callback": "http://127.0.0.1:1/x", "pid": 0,
+    }).status_code == 200
+    assert client.post("/v1/deregister", json={"id": "a"}).status_code == 200
+    assert "a" in bus._lazy_suppressed
+
+    result = await bus.handle_request(RequestMessage(agent_id="a", operation="x"))
+    assert launched == []
+    assert "no healthy agent" in result["error"]
+
+
+def test_start_agent_already_running_lifts_suppression(tmp_path):
+    """An explicit start of an agent that is already up (launched out-of-band)
+    still lifts the stop suppression."""
+    bus = _bus(tmp_path, lazy_eligible=["a"])
+    _install(bus.db, "a")
+    bus.stop_agent("a")
+    bus.db.register_agent(agent_id="a", agent_type="test", callback_url="ws", pid=0)
+
+    assert bus.start_agent("a")["status"] == "already_running"
     assert "a" not in bus._lazy_suppressed
 
 
