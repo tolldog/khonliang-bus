@@ -1383,7 +1383,7 @@ to accommodate a check.
 | `PrivatePIDs=yes`, `ProtectProc=invisible` | Keep host processes out of the check's PID and `/proc` view, including other processes using the same uid. |
 | `PrivateTmp=yes`, `ProtectSystem=strict`, `ProtectHome=tmpfs` | Give the check private scratch space, make the system read-only, and hide real home directories and their credentials. |
 | `TemporaryFileSystem=/opt/khonliang:ro`, `BindPaths=<workspace>`, `BindReadOnlyPaths=<workspace>/.git` | Hide sibling workspaces and the source repo's gitdir; make only the selected worktree writable outside private scratch space. The read-only `.git` file prevents the check from repointing the worktree at another gitdir. |
-| `InaccessiblePaths=/etc/khonliang-gateway /etc/khonliang-sandbox /run /var/lib/khonliang-gateway /var/lib/khonliang-gw-broker` | Hide policy, gateway/broker state and host runtime sockets. For `network: true`, bind `/run/systemd/resolve/resolv.conf` read-only over `/etc/resolv.conf` so DNS does not use the blocked loopback stub. |
+| `InaccessiblePaths=/etc/khonliang-gateway /etc/khonliang-sandbox /run /var/lib/khonliang-gateway /var/lib/khonliang-gw-broker` | Hide policy, gateway/broker state and host runtime sockets. For `network: true`, bind the operator-configured `sandbox_resolv_conf` read-only over `/etc/resolv.conf` so DNS does not depend on the host's resolver configuration. |
 | `RestrictAddressFamilies=AF_INET AF_INET6`, `IPAddressDeny=localhost link-local multicast` and configurable `deny_networks`; add `IPAddressDeny=any` for `network: false` | Disallow Unix sockets and netlink. Even with outbound internet enabled, deny host interface addresses and private networks. Defaults include all host interface addresses, RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), `100.64.0.0/10`, `fc00::/7`, and link-local. |
 | `MemoryMax`, `CPUQuota`, `TasksMax`, `RuntimeMaxSec=timeout_s` | Bound memory, CPU, process count and runtime, including child processes. |
 | Only `PATH`, `HOME`, `LANG`, `TMPDIR` in the configured command environment; use a private `HOME` such as `/tmp/home` | Do not inherit credentials or agent settings; give tools writable home and temporary directories without exposing the account's real home. |
@@ -1392,8 +1392,10 @@ Loopback denial alone does not protect services bound to host interfaces:
 on tolltop-ai the bus listens on `0.0.0.0:8788`, Mattermost on `*:8065`,
 and Ollama on `*:11434`. Enforcing §6.3's bus authorization boundary would
 remove the unauthenticated restart route's dependence on sandbox network
-denials, but not the need to isolate the other services. For outbound DNS,
-configure a resolver reachable under the same deny policy.
+denials, but not the need to isolate the other services. A `network: true`
+check refuses to start unless `sandbox_resolv_conf` is configured. The file
+must list resolvers outside `deny_networks`, such as public resolvers, that
+are reachable under the sandbox's deny policy.
 
 For the tolltop-ai `act-pretest` check, the read-only toolchain includes
 `/usr/local/bin/act`, `/usr/local/bin/act-pretest`, the cache seed at
@@ -1431,10 +1433,14 @@ and the optional `head_sha`. The runner accepts `exec` only from the gateway uid
 Before starting the command, the root runner requires `cwd` to resolve
 beneath the configured workspace root and be a linked Git worktree whose
 resolved `commondir` equals `<source_root>/<expected_repo>/.git` under the
-configured source root (default `/opt/khonliang/src`). If `head_sha` is set,
-the runner also requires `HEAD` to equal that SHA and the worktree to be
-clean at dispatch. That check does not freeze the worktree. If verification
-fails, the runner returns `error: "workspace_invalid"` without starting a unit.
+configured source root (default `/opt/khonliang/src`). The root runner never
+runs Git as root. If `head_sha` is set, it checks that `HEAD` equals that SHA
+and the worktree is clean in a short-lived transient unit as the exec user
+(`khonliang` on tolltop-ai), with the Tier 0 Git hardening (§13.1). Any Git
+filters invoked by the check run with the same privileges as the approved
+Tier 2 command, not with additional privilege. That check does not freeze
+the worktree. If verification fails, the runner returns
+`error: "workspace_invalid"` without starting the command unit.
 
 Run `exec` unsandboxed as `User=khonliang` on tolltop-ai, not as root or
 `khonliang-gw`. The transient unit sets `RuntimeMaxSec` and
