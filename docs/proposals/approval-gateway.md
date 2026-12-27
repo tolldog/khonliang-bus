@@ -33,8 +33,8 @@ Goals:
 3. An **audit log** records proposals, decisions, approvers and outcomes.
 
 Non-goals: replacing `khonliang-deploy` or the bus supervisor (the gateway
-calls them); a sandbox for what agents run as their own users; a free-form
-"run this command as root" path (§3 explains why there is none).
+calls them); a general-purpose sandbox for all agent activity (§13 isolates
+canned checks only); a free-form "run this command as root" path.
 
 Acceptance (from the FR): a config edit proposed by an agent is applied only
 after approval and is logged; reading the TabbyAPI journal through the gateway
@@ -121,9 +121,11 @@ plus the rendered before/after diff that the gateway computes from the base.
 
 Not agent kinds, and handled by the operator directly:
 
-- **Free-form commands.** No-shell execution and argv deny lists do not limit
-  what an approved program can read or launch. A missing kind gets an FR for a
-  new typed kind.
+- **Free-form commands as standalone proposals or privileged jobs.** No-shell
+  execution and argv deny lists do not limit what an approved program can read
+  or launch. For a registered workspace, §13 permits `shell_exec` only as an
+  approved plan step, running as the unprivileged operator account. Missing
+  privileged operations still need an FR for a new typed kind.
 - **systemd manager and unit-definition changes** (`enable`, `disable`,
   `daemon-reload`, unit files, drop-ins). These decide what runs and as whom.
 - **Edits to gateway policy, helpers, deploy hooks, bus launch specs and unit
@@ -620,7 +622,8 @@ Recovery is per handler and never replays a mutation. Each handler reports
 
 Access: proposal detail is readable by the proposer uid and approvers. Bus
 events carry only id, kind and state. Retention: keep everything; captured
-output is capped in `detail_json`.
+output is capped in `detail_json`. For `shell_exec`, audit only output
+metadata and keep the tail separately for seven days (§13.4).
 
 ## 9. Failure and timeout behaviour
 
@@ -788,8 +791,10 @@ and file ownership on prod. Agents write it up and do not execute it.
 ## 12. Plans, approval templates and precedent
 
 A plan authorizes follow-through on a direction Tim has reviewed, not a new
-capability or a general command. The gateway owns matching, verification,
-dispatch and audit. The coordinator owns implementation and review scheduling.
+capability or an open-ended grant to run commands. A `shell_exec` step binds
+a specific command and workspace (§13). The gateway owns matching,
+verification, dispatch and audit. The coordinator owns implementation and
+review scheduling.
 
 ### 12.1 Template catalog
 
@@ -901,6 +906,12 @@ any canonical content requires approval of a new digest, not a renewal.
   agent is still installed on the bound host. Verify the §6.3 intentional
   stop and dispatch policy where applicable. Agent registration metadata and
   proposer-supplied evidence never grant authority.
+- **`shell_exec`:** Require an enrolled repo in the plan's repo set, a
+  workspace that exists and resolves to a worktree of that repo under the
+  configured workspace root, and valid, exact argv and timeout (§13.4).
+  Require an approved plan in its current window. No CI or review evidence
+  is required for this kind; approval and fresh target verification are
+  required.
 
 ### 12.4 Step execution
 
@@ -936,12 +947,14 @@ automatically retry a started mutation, even if it reports failure (§9).
 | `pr_merge` | Use the gateway's own repo-scoped GitHub App installation credential, with the equivalent of `gh pr merge <number> --repo <repo> --squash --match-head-commit <verified-head-sha>`; do not use `--admin` or enqueue a delayed auto-merge. The equivalent GitHub merge API must use `merge_method=squash` and the head `sha` precondition. Record the resulting squash SHA, never infer it from the PR head. Branch protection must continue to enforce required CI/review checks at GitHub's merge boundary. |
 | `deploy` | Queue the root-owned `gw-deploy` via the §6.2 broker before the claim. Use the lowercase SHA-256 hex of canonical JSON `[plan_id, step_id, request_key]` as the stable broker request ID. The helper wraps operator-owned `khonliang-deploy --ref <sha>` for the registered repo under §6.2's fetch/build/import/activate isolation; never run repo-supplied code as root. At `authorize_start`, verify and commit the claim linking the broker ID to the new `execution_id`; acknowledge only after commit. Reconcile by broker ID and record the activated SHA and result against the execution. |
 | `agent_restart` | In staging before cutover, call the bus lifecycle `POST /v1/install/{id}/restart` with the gateway's bus token through the protected interface, not an agent credential. Treat a transport error after dispatch as ambiguous, not a retry. At Phase 4 replace this interim path with the sole gateway/broker dispatch of §6.3 and §11 resolution 6; keep the installed-agent check and execution ID. |
+| `shell_exec` | Verify, claim, then send `exec` to the runner under a stable request ID tied to the execution. The runner starts the exact argv as the operator account, without the Tier 1 sandbox. Map pre-send connection failure to `not_started`, ambiguous dispatch to `outcome_unknown`, and a completed result to `succeeded` only for exit code 0 (§13.4). Audit the exit code, duration and output-tail hash, not the output. |
 
 Audit every verification and outcome against `plan_id`, `step_id` and, for
 claims, `execution_id`, with filtered evidence and timestamps. On crash,
-replay only the audit spool, never a mutation. Reconcile deploy/broker jobs by
-request ID. For merge, use GitHub's merged PR and exact commit/action
-evidence; for lifecycle, use a terminal response or job record tied to this
+replay only the audit spool, never a mutation. Reconcile deploy/broker jobs
+and `shell_exec` by durable request ID (§13). For merge, use GitHub's merged
+PR and exact commit/action evidence; for lifecycle, use a terminal response
+or job record tied to this
 request, not an observation that the agent is now running. If attribution
 or completion cannot be proved, record `outcome_unknown`, block dependents
 and new conflicting writes, and ask Tim to reconcile (§8–§9).
@@ -1074,7 +1087,7 @@ CREATE TABLE plans (
 );
 CREATE TABLE plan_steps (
   plan_id TEXT NOT NULL REFERENCES plans(plan_id), step_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('pr_merge','deploy','agent_restart')),
+  kind TEXT NOT NULL CHECK (kind IN ('pr_merge','deploy','agent_restart','shell_exec')),
   max_executions INTEGER NOT NULL CHECK (max_executions > 0),
   PRIMARY KEY (plan_id, step_id)
 );
@@ -1178,7 +1191,7 @@ as the caller to the gateway UDS.
 | `plan templates` | `plan_templates` | `{}` → active template names, versions, digests, slot schemas and step definitions |
 | `plan draft --json -` | `plan_draft` | `{template, template_version, slots, title, direction_summary}` → normalized canonical content, `plan_digest`, validation diagnostics or error; no authority or execution |
 | `plan submit --json -` | `plan_submit` | `{draft, plan_digest, submit_key}` → `{plan_id, plan_digest, state, expires_at}`; independently instantiate and reject a stale digest |
-| `plan status <plan_id>` | `plan_status` | `{plan_id}` → plan ID, digest, current window/deadline, decision, plan/step states, request and execution IDs, filtered evidence/outcomes and effective plan ID if narrowed; proposer uid or Tim only |
+| `plan status <plan_id>` | `plan_status` | `{plan_id}` → plan ID, digest, current window/deadline, decision, plan/step states, request and execution IDs, filtered evidence/outcomes, any unexpired filtered `shell_exec` output tail (§13.4), and effective plan ID if narrowed; proposer uid or Tim only |
 | `plan execute <plan_id> <step_id> --json -` | `plan_execute_step` | `{plan_id, step_id, params, request_key}` → `{plan_id, step_id, request_key, state, execution_id?}`; async, no fallback |
 | `plan precedent --json -` | `plan_precedent` | `{draft, limit?, cursor?}` (default 10, max 50/page) → ranked visible matches, next cursor, counts/rates over the full visible match set, removed steps and any visible promotion suggestion |
 
@@ -1205,6 +1218,12 @@ reads status, follows the effective plan ID for a narrowed decision, and
 requests ready steps using stable request keys. Missing events are harmless.
 Dependency successes come from the gateway, not agent messages.
 
+Agents use the developer MCP Tier 0 tools for operations that never execute
+repo code and Tier 1 tools for supported checks. For any other command,
+request a plan with a `shell_exec` step and wait for the gateway to authorize
+it. Never SSH to run it, or fall back to a shell if a tool or the gateway is
+unavailable (§13).
+
 ### 12.9 First slice and enforcement
 
 Implement this first slice in `tolldog/khonliang-gateway` (§11 resolution 1):
@@ -1228,3 +1247,167 @@ agent cannot directly merge, deploy or restart a managed agent; that an
 out-of-plan or unverified request does not mutate; and that a matching
 approved request produces one side effect and a linked verification,
 claim and outcome even when the client retries.
+
+## 13. Command execution tiers
+
+On tolltop-ai, replace agent-facing shell-level MCP access with three
+independently enabled tiers. Existing tools stay enabled until the
+replacement ships; their presence is not part of the final security
+boundary. Tiers 0 and 1 do not require the gateway. Tier 2 is a gateway
+plan step and can be enabled or disabled independently of the other tiers.
+
+| Tier | What runs | Authorization |
+|---|---|---|
+| 0 | Canned developer MCP commands that never execute repo-controlled code | Always allowed when enabled; no approval |
+| 1 | Canned checks that execute repo code, including `pytest`, `act-pretest` and `run_tests` | No approval; run through the configured check backend |
+| 2 | Other commands as explicit argv, through `shell_exec` | Gateway approval, including plan-scoped approval; intentionally unsandboxed |
+
+### 13.1 Threat model and backend choice
+
+A fixed command name does not make a check safe. `pytest` imports test
+modules and `conftest.py`; `act-pretest` runs workflow steps; and `run_tests`
+runs repo tests. An agent with `workspace_write` can change those inputs
+before invoking the check. Treat Tier 1 as execution of arbitrary code from
+the selected workspace, even when no free-form flags are allowed.
+
+Tier 0 tools must not invoke project hooks, imports or executables. Invoke
+trusted Python tools with `python -I` so the working directory, user site
+and `PYTHON*` environment cannot redirect imports into repo-controlled code.
+A tool that intentionally loads project code belongs in Tier 1, regardless
+of how its entry point is invoked.
+
+| Tier 1 backend | What is isolated | What is not |
+|---|---|---|
+| `systemd` (default on Linux with systemd) | Host process visibility, filesystem writes outside the workspace and private scratch space, local socket access, and loopback; resource and runtime limits; no IP access unless the check opts into outbound network | Runs as the same uid as the agent and relies on systemd namespacing, not a separate Unix identity; can read the workspace and can exfiltrate its contents when outbound networking is enabled |
+| `none` (explicit opt-in) | Scrubbed environment and timeout only | Runs the canned argv directly as the calling user; no filesystem, process, network or resource isolation. Log a clear one-time warning that Tier 1 is not isolated. |
+
+Keep the backend interface small: it runs the validated canned command and
+returns its result. Do not silently fall back to `none` when `systemd` is
+unavailable. No other backend is part of this design. The sandbox is for
+Tier 1 only: Tier 2 has the shared `khonliang` account's host access until the
+Phase 4 identity split (§11 resolution 9). Approval cannot make that
+execution safe or give same-uid agents distinct attribution.
+
+### 13.2 Runner and catalog
+
+The `systemd` backend uses the root-owned `khonliang-gateway sandbox` daemon
+(`khonliang_gateway/sandbox/`) under
+`deploy/systemd/khonliang-sandbox.service`. On tolltop-ai it runs as root and
+listens at `/run/khonliang-sandbox/runner.sock`. The directory is
+`root:khonliang` mode `0750`, and the socket is group `khonliang` mode `0660`.
+Give the gateway service account permission to connect without changing
+its uid. Socket permissions are not authorization: the daemon checks
+`SO_PEERCRED`, allowing uid `khonliang` to use `run` only and uid
+`khonliang-gw` to use `exec` only. It drops all other peers and
+peer/operation combinations.
+
+Paths, executables, users, groups, peer uids, tier switches and backend
+selection are operator configuration. The paths and identities here
+document the tolltop-ai defaults, not constants required on other hosts.
+The root-owned check catalog defaults to `/etc/khonliang-sandbox/checks.yaml`
+(example: `deploy/sandbox-checks.example.yaml`). Each named entry defines an
+argv template, an argument schema, `timeout_s`, `memory_max`, `cpu_quota`,
+`tasks_max` and a `network` boolean. Callers cannot change those settings or
+supply free-form args:
+
+- `pytest`: paths resolving inside the workspace, `-k <expr>` with an
+  expression not beginning with `-`, and `-x`.
+- `act-pretest`: `-j <job>`, where the job matches `[A-Za-z0-9_-]+`.
+
+A `run` workspace must resolve beneath the configured workspace root
+(default `/opt/khonliang/workspaces`), be owned by `khonliang`, and be a Git
+worktree with a `.git` **file**, not a `.git` directory.
+
+Send one JSON line per request. `run` takes a canned check and bounded
+arguments; `exec` takes the approved command and working directory:
+
+```json
+{"op":"run","request_id":"run-1","check":"pytest","workspace":"/opt/khonliang/workspaces/example/topic","args":["tests","-x"]}
+{"op":"exec","request_id":"exec-1","argv":["/usr/bin/printf","%s\n","example"],"cwd":"/opt/khonliang/workspaces/example/topic","timeout_s":30}
+```
+
+The response has `request_id`, `exit_code` (integer or null), `timed_out`
+(boolean), `duration_s` (seconds, float), `output_tail` (string, at most
+20,000 characters), and `error` (string or null). The runner captures output
+with a bounded tail, kills the unit on timeout, and reports `timed_out`.
+
+`khonliang_gateway/sandbox/client.py` provides `SandboxClient(socket_path)`
+with async `run(*, request_id, check, workspace, args)` and
+`exec(*, request_id, argv, cwd, timeout_s)`, both returning the response
+object. A connection failure before sending raises `SandboxNotStarted`.
+Losing the reply after sending raises `SandboxOutcomeUnknown`, not a
+signal to retry the command.
+
+### 13.3 Tier 1 systemd confinement
+
+Launch each check as a transient unit with
+`systemd-run --wait --pipe --collect --quiet` (or its D-Bus equivalent).
+On tolltop-ai, AppArmor restricts unprivileged user namespaces, so the root
+runner asks systemd to establish the isolation. The runner owns the unit
+settings; the check itself never runs as root. Do not weaken these defaults
+to accommodate a check.
+
+| Setting | Purpose |
+|---|---|
+| `User=khonliang`, `WorkingDirectory=<workspace>`, `NoNewPrivileges=yes`, empty `CapabilityBoundingSet=` | Start in the validated worktree as an unprivileged identity, without capabilities or privilege gain on exec. |
+| `PrivatePIDs=yes`, `ProtectProc=invisible` | Keep host processes out of the check's PID and `/proc` view, including other processes using the same uid. |
+| `PrivateTmp=yes`, `ProtectSystem=strict`, `ProtectHome=tmpfs` | Give the check private scratch space, make the system read-only, and hide real home directories and their credentials. |
+| `TemporaryFileSystem=/opt/khonliang:ro`, `BindPaths=<workspace>`, `BindReadOnlyPaths=<workspace>/.git` | Hide sibling workspaces and the source repo's gitdir; make only the selected worktree writable outside private scratch space. The read-only `.git` file prevents the check from repointing the worktree at another gitdir. |
+| `InaccessiblePaths=/etc/khonliang-gateway /etc/khonliang-sandbox /run /var/lib/khonliang-gateway /var/lib/khonliang-gw-broker` | Hide policy, gateway/broker state and host runtime sockets. Keep only `/run/systemd/resolve` visible if required for DNS. |
+| `RestrictAddressFamilies=AF_INET AF_INET6`, `IPAddressDeny=localhost link-local multicast`; add `IPAddressDeny=any` for `network: false` | Disallow Unix sockets and netlink. Even with outbound internet enabled, deny loopback so a check cannot reach the unauthenticated bus restart endpoint at `127.0.0.1:8788` or Mattermost at `127.0.0.1:8065`; deny link-local and multicast as well. |
+| `MemoryMax`, `CPUQuota`, `TasksMax`, `RuntimeMaxSec=timeout_s` | Bound memory, CPU, process count and runtime, including child processes. |
+| Only `PATH`, `HOME`, `LANG`, `TMPDIR` in the configured command environment; use a private `HOME` such as `/tmp/home` | Do not inherit credentials or agent settings; give tools writable home and temporary directories without exposing the account's real home. |
+
+For the tolltop-ai `act-pretest` check, the read-only toolchain includes
+`/usr/local/bin/act`, `/usr/local/bin/act-pretest`, the cache seed at
+`/opt/act-toolcache` and its symlink targets in `/opt/act-python`, and Node
+in `/opt/act-node`. The check can copy the seed to
+`$HOME/.cache/act-toolcache` inside its private home. Enable outbound network
+for this catalog entry if it needs pip downloads; this does not allow
+loopback.
+
+### 13.4 Tier 2: the `shell_exec` plan step
+
+Params are exactly `repo` (enrolled repo), `workspace` (absolute path beneath
+the configured workspace root), `argv` (1–64 strings, each at most 4,096
+bytes, no NUL) and `timeout_s` (integer, 1–3,600). `argv[0]` names an
+absolute executable or a command resolved on `PATH`. There is no implicit
+shell. The canonical plan digest binds the exact argv in order, timeout,
+and workspace/working directory, including the resolved target (§12.2).
+Templates may pin argv prefixes; the rest of the argv still has to match the
+approved plan exactly.
+
+At dispatch, require the workspace to exist, resolve beneath the configured
+root, and be a worktree of the enrolled repo. Revalidate argv and timeout,
+resolve the working directory, and verify authority for the approved plan
+and its current window (§12.3–§12.4). There is no CI or review evidence
+requirement. Verify, commit the execution claim, then call
+`SandboxClient.exec` with the stable request ID, exact argv, verified cwd
+and timeout. The runner accepts `exec` only from the gateway uid.
+
+Run `exec` unsandboxed as `User=khonliang` on tolltop-ai, not as root or
+`khonliang-gw`. The transient unit sets `RuntimeMaxSec` and
+`NoNewPrivileges=yes` and kills its cgroup on timeout. It does not apply
+the Tier 1 filesystem, process or network isolation: the purpose of Tier 2
+is to permit approved access beyond that sandbox.
+
+Before starting a command, durably record its request ID in the root-owned
+runner state (`/var/lib/khonliang-sandbox/exec.sqlite3` by default). A
+repeat returns the stored result and never runs again. A crash mid-run
+leaves the request `unknown` and it is never rerun. Reconciliation must
+consult the existing request, not submit a new command or assume that an
+absent reply means no effect.
+
+| Runner/client outcome | Gateway result |
+|---|---|
+| `SandboxNotStarted` (connect failure before sending) | `not_started` |
+| `SandboxOutcomeUnknown` (reply lost after sending), or a durable `unknown` result | `outcome_unknown` |
+| Terminal response with `exit_code=0` | `succeeded` |
+| Other terminal response, including timeout | `failed` |
+
+Audit the exit code, duration and SHA-256 of the output tail, never the
+output itself. Keep the tail in gateway-private state for seven days,
+then expire it. The only output route is `plan_status` for the plan's
+proposer uid or approver, through the §7 egress filter. Do not include
+output in notifications, bus events, precedent, or the execution
+response.
