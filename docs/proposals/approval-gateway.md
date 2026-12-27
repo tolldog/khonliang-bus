@@ -907,11 +907,11 @@ any canonical content requires approval of a new digest, not a renewal.
   stop and dispatch policy where applicable. Agent registration metadata and
   proposer-supplied evidence never grant authority.
 - **`shell_exec`:** Require an enrolled repo in the plan's repo set, a
-  workspace that exists and resolves to a worktree of that repo under the
-  configured workspace root, and valid, exact argv and timeout (§13.4).
-  Require an approved plan in its current window. No CI or review evidence
-  is required for this kind; approval and fresh target verification are
-  required.
+  lexically valid workspace beneath the configured workspace root, and
+  valid, exact argv and timeout (§13.4). Require an approved plan in its
+  current window. The gateway does not read worktree metadata; the root
+  runner verifies the worktree and repo before starting the command. No CI
+  or review evidence is required for this kind.
 
 ### 12.4 Step execution
 
@@ -947,15 +947,15 @@ automatically retry a started mutation, even if it reports failure (§9).
 | `pr_merge` | Use the gateway's own repo-scoped GitHub App installation credential, with the equivalent of `gh pr merge <number> --repo <repo> --squash --match-head-commit <verified-head-sha>`; do not use `--admin` or enqueue a delayed auto-merge. The equivalent GitHub merge API must use `merge_method=squash` and the head `sha` precondition. Record the resulting squash SHA, never infer it from the PR head. Branch protection must continue to enforce required CI/review checks at GitHub's merge boundary. |
 | `deploy` | Queue the root-owned `gw-deploy` via the §6.2 broker before the claim. Use the lowercase SHA-256 hex of canonical JSON `[plan_id, step_id, request_key]` as the stable broker request ID. The helper wraps operator-owned `khonliang-deploy --ref <sha>` for the registered repo under §6.2's fetch/build/import/activate isolation; never run repo-supplied code as root. At `authorize_start`, verify and commit the claim linking the broker ID to the new `execution_id`; acknowledge only after commit. Reconcile by broker ID and record the activated SHA and result against the execution. |
 | `agent_restart` | In staging before cutover, call the bus lifecycle `POST /v1/install/{id}/restart` with the gateway's bus token through the protected interface, not an agent credential. Treat a transport error after dispatch as ambiguous, not a retry. At Phase 4 replace this interim path with the sole gateway/broker dispatch of §6.3 and §11 resolution 6; keep the installed-agent check and execution ID. |
-| `shell_exec` | Verify, claim, then send `exec` to the runner under a stable request ID tied to the execution. The runner starts the exact argv as the operator account, without the Tier 1 sandbox. Map pre-send connection failure to `not_started`, ambiguous dispatch to `outcome_unknown`, and a completed result to `succeeded` only for exit code 0 (§13.4). Audit the exit code, duration and output-tail hash, not the output. |
+| `shell_exec` | Verify, claim, then send `exec` with `expected_repo` to the runner under a stable request ID tied to the execution. The runner validates the worktree before starting the exact argv as the operator account, without the Tier 1 sandbox. Map `workspace_invalid` and pre-send connection failure to `not_started`, ambiguous dispatch to `outcome_unknown`, and a completed result to `succeeded` only for exit code 0 (§13.4). Audit the exit code, duration and output-tail hash, not the output. |
 
 Audit every verification and outcome against `plan_id`, `step_id` and, for
 claims, `execution_id`, with filtered evidence and timestamps. On crash,
 replay only the audit spool, never a mutation. Reconcile deploy/broker jobs
 and `shell_exec` by durable request ID (§13). For merge, use GitHub's merged
 PR and exact commit/action evidence; for lifecycle, use a terminal response
-or job record tied to this
-request, not an observation that the agent is now running. If attribution
+or job record tied to this request, not an observation that the agent is now
+running. If attribution
 or completion cannot be proved, record `outcome_unknown`, block dependents
 and new conflicting writes, and ask Tim to reconcile (§8–§9).
 
@@ -1279,14 +1279,16 @@ of how its entry point is invoked.
 | Tier 1 backend | What is isolated | What is not |
 |---|---|---|
 | `systemd` (default on Linux with systemd) | Host process visibility, filesystem writes outside the workspace and private scratch space, local socket access, and loopback; resource and runtime limits; no IP access unless the check opts into outbound network | Runs as the same uid as the agent and relies on systemd namespacing, not a separate Unix identity; can read the workspace and can exfiltrate its contents when outbound networking is enabled |
-| `none` (explicit opt-in) | Scrubbed environment and timeout only | Runs the canned argv directly as the calling user; no filesystem, process, network or resource isolation. Log a clear one-time warning that Tier 1 is not isolated. |
+| `none` (developer MCP without `sandbox_socket`) | Scrubbed environment and timeout only | Runs the canned argv directly as the calling user; no filesystem, process, network or resource isolation. Log a clear one-time warning that Tier 1 is not isolated. |
 
+The developer MCP uses the sandboxed backend when `sandbox_socket` is set
+and the `none` backend when it is not. Configure the socket on tolltop-ai.
 Keep the backend interface small: it runs the validated canned command and
-returns its result. Do not silently fall back to `none` when `systemd` is
-unavailable. No other backend is part of this design. The sandbox is for
-Tier 1 only: Tier 2 has the shared `khonliang` account's host access until the
-Phase 4 identity split (§11 resolution 9). Approval cannot make that
-execution safe or give same-uid agents distinct attribution.
+returns its result. Do not silently fall back to `none` when a configured
+sandbox is unavailable. No other backend is part of this design. The
+sandbox is for Tier 1 only: Tier 2 has the shared `khonliang` account's host
+access until the Phase 4 identity split (§11 resolution 9). Approval cannot
+make that execution safe or give same-uid agents distinct attribution.
 
 ### 13.2 Runner and catalog
 
@@ -1316,14 +1318,19 @@ supply free-form args:
 
 A `run` workspace must resolve beneath the configured workspace root
 (default `/opt/khonliang/workspaces`), be owned by `khonliang`, and be a Git
-worktree with a `.git` **file**, not a `.git` directory.
+worktree with a `.git` **file**, not a `.git` directory. The developer MCP
+`run_tests` tool accepts an optional `workspace` argument; otherwise it
+uses `project.repo`. In sandbox mode, if `workspace` is omitted and
+`project.repo` is not a linked worktree, `run_tests` errors instead of
+running against the source checkout.
 
 Send one JSON line per request. `run` takes a canned check and bounded
-arguments; `exec` takes the approved command and working directory:
+arguments; `exec` takes the approved command, working directory and
+enrolled repo ID as `expected_repo`:
 
 ```json
 {"op":"run","request_id":"run-1","check":"pytest","workspace":"/opt/khonliang/workspaces/example/topic","args":["tests","-x"]}
-{"op":"exec","request_id":"exec-1","argv":["/usr/bin/printf","%s\n","example"],"cwd":"/opt/khonliang/workspaces/example/topic","timeout_s":30}
+{"op":"exec","request_id":"exec-1","argv":["/usr/bin/printf","%s\n","example"],"cwd":"/opt/khonliang/workspaces/example/topic","timeout_s":30,"expected_repo":"example"}
 ```
 
 The response has `request_id`, `exit_code` (integer or null), `timed_out`
@@ -1333,7 +1340,7 @@ with a bounded tail, kills the unit on timeout, and reports `timed_out`.
 
 `khonliang_gateway/sandbox/client.py` provides `SandboxClient(socket_path)`
 with async `run(*, request_id, check, workspace, args)` and
-`exec(*, request_id, argv, cwd, timeout_s)`, both returning the response
+`exec(*, request_id, argv, cwd, timeout_s, expected_repo)`, both returning the response
 object. A connection failure before sending raises `SandboxNotStarted`.
 Losing the reply after sending raises `SandboxOutcomeUnknown`, not a
 signal to retry the command.
@@ -1368,22 +1375,31 @@ loopback.
 
 ### 13.4 Tier 2: the `shell_exec` plan step
 
+In v1, a `shell_exec` plan has exactly one step, a `shell_exec`. Its template
+may set an optional literal `argv_prefix`, not a glob or expression.
+
 Params are exactly `repo` (enrolled repo), `workspace` (absolute path beneath
 the configured workspace root), `argv` (1–64 strings, each at most 4,096
 bytes, no NUL) and `timeout_s` (integer, 1–3,600). `argv[0]` names an
 absolute executable or a command resolved on `PATH`. There is no implicit
 shell. The canonical plan digest binds the exact argv in order, timeout,
-and workspace/working directory, including the resolved target (§12.2).
-Templates may pin argv prefixes; the rest of the argv still has to match the
+repo and workspace/working directory (§12.2). A template prefix constrains
+which commands can be drafted; the entire argv still has to match the
 approved plan exactly.
 
-At dispatch, require the workspace to exist, resolve beneath the configured
-root, and be a worktree of the enrolled repo. Revalidate argv and timeout,
-resolve the working directory, and verify authority for the approved plan
-and its current window (§12.3–§12.4). There is no CI or review evidence
-requirement. Verify, commit the execution claim, then call
-`SandboxClient.exec` with the stable request ID, exact argv, verified cwd
-and timeout. The runner accepts `exec` only from the gateway uid.
+At dispatch the gateway checks the workspace path lexically, revalidates
+argv, repo enrollment and timeout, and verifies authority for the
+approved plan and its current window (§12.3–§12.4). It has no read access to
+worktree metadata. There is no CI or review evidence requirement. Verify,
+commit the execution claim, then call `SandboxClient.exec` with the stable
+request ID, exact argv, cwd and timeout, and the enrolled repo ID as
+`expected_repo`. The runner accepts `exec` only from the gateway uid.
+
+Before starting the command, the root runner requires `cwd` to resolve
+beneath the configured workspace root and be a linked Git worktree whose
+resolved `commondir` equals `<source_root>/<expected_repo>/.git` under the
+configured source root (default `/opt/khonliang/src`). If verification
+fails, it returns `error: "workspace_invalid"` without starting a unit.
 
 Run `exec` unsandboxed as `User=khonliang` on tolltop-ai, not as root or
 `khonliang-gw`. The transient unit sets `RuntimeMaxSec` and
@@ -1401,6 +1417,7 @@ absent reply means no effect.
 | Runner/client outcome | Gateway result |
 |---|---|
 | `SandboxNotStarted` (connect failure before sending) | `not_started` |
+| Runner returns `workspace_invalid` (worktree verification failed before start) | `not_started` |
 | `SandboxOutcomeUnknown` (reply lost after sending), or a durable `unknown` result | `outcome_unknown` |
 | Terminal response with `exit_code=0` | `succeeded` |
 | Other terminal response, including timeout | `failed` |
