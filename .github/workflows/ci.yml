@@ -21,6 +21,6 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install test dependencies
-        run: python -m pip install '.[test,mcp]'
+        run: python -m pip install -r requirements-dev.txt '.[test]'
       - name: Run tests
         run: python -m pytest -q

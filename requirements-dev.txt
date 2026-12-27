@@ -1,0 +1,2 @@
+# CI and the sandbox venv_setup both install this file.
+.[mcp]
