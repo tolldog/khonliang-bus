@@ -44,7 +44,9 @@ import httpx
 
 try:  # mcp 2.x renamed FastMCP to MCPServer; same tool add/remove/list API.
     from mcp.server.mcpserver import Context, MCPServer
-except ModuleNotFoundError:  # mcp 1.x (kept for envs that still pin mcp<2)
+except ModuleNotFoundError as exc:  # mcp 1.x (kept for envs that still pin mcp<2)
+    if exc.name != "mcp.server.mcpserver":
+        raise  # a real missing dependency inside mcp 2.x, not a 1.x install
     from mcp.server.fastmcp import Context
     from mcp.server.fastmcp import FastMCP as MCPServer
 
@@ -1448,11 +1450,12 @@ class BusMCPAdapter:
             for s in (skills or []):
                 tn = self._fit_tool_name(f"{prefix}{s['name']}")
                 want_desc[tn] = s.get("description", "") or f"{agent_id} skill: {s['name']}"
+            registered_desc = await self._registered_tool_descriptions()
             for tool_name in sorted(unchanged):
                 want = want_desc.get(tool_name)
                 if want is None:
                     continue  # not in /v1/skills payload; leave as-is
-                have = await self._registered_tool_description(tool_name)
+                have = registered_desc.get(tool_name)
                 if have is None or have == want:
                     continue
                 try:
@@ -1478,7 +1481,9 @@ class BusMCPAdapter:
 
     async def _notify_list_changed(self, ctx: Context) -> bool:
         """Fire MCP ``notifications/tools/list_changed`` to the active session.
-        Returns True iff the notification was sent.
+        Returns True iff the session send or the subscription publish succeeded;
+        neither confirms a client received it (a 2026-07-28 client with no open
+        ``subscriptions/listen`` stream gets nothing).
 
         Best-effort: some transports / clients don't support the notification,
         and the session may not expose ``send_tool_list_changed`` on all
@@ -1539,15 +1544,12 @@ class BusMCPAdapter:
         keep = max(0, budget - len(suffix))
         return (raw_name[:keep] + suffix)[:budget]
 
-    async def _registered_tool_description(self, tool_name: str) -> str | None:
-        """A registered tool's current description, or None if not registered.
+    async def _registered_tool_descriptions(self) -> dict[str, str | None]:
+        """Registered tool name -> current description, from one listing.
 
         Lets a resync detect a description change on an unchanged tool name.
         """
-        for tool in await self.mcp.list_tools():
-            if tool.name == tool_name:
-                return tool.description
-        return None
+        return {tool.name: tool.description for tool in await self.mcp.list_tools()}
 
     def _register_one_skill(self, agent_id: str, skill_name: str) -> bool:
         """Register one skill tool. Returns True iff it was newly registered.

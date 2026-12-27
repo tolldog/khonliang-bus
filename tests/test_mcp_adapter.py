@@ -890,6 +890,38 @@ def test_bus_refresh_skills_tool_reports_added(bus_client):
     assert "+1" in text
 
 
+async def test_bus_refresh_skills_notifies_subscribed_client_over_protocol(bus_client):
+    """End to end on mcp 2.x: a 2026-07-28 client listening for tool changes
+    gets an event when bus_refresh_skills adds a skill, and its next
+    tools/list includes the new tool."""
+    pytest.importorskip("mcp.server.mcpserver")
+    import anyio
+    from mcp import Client
+
+    a = BusMCPAdapter("http://testserver")
+    _wire_http(a, bus_client)
+    mcp = a.build()
+    bus_client.post("/v1/register", json={
+        "id": "researcher-primary",
+        "callback": "http://localhost:9001",
+        "pid": 1,
+        "version": "0.7.0",
+        "skills": [
+            {"name": "find_papers", "description": "Search for papers"},
+            {"name": "synergize", "description": "Classify concepts"},
+            {"name": "brand_new", "description": "Freshly added"},
+        ],
+    })
+    async with Client(mcp, mode="auto") as client:
+        async with client.listen(tools_list_changed=True) as sub:
+            await client.call_tool("bus_refresh_skills", {})
+            with anyio.fail_after(5):
+                event = await sub.__anext__()
+            assert type(event).__name__ == "ToolsListChanged"
+        names = {t.name for t in (await client.list_tools()).tools}
+    assert "researcher-primary.brand_new" in names
+
+
 class _StubSession:
     """Tracks send_tool_list_changed calls for notification tests."""
     def __init__(self):
@@ -1039,7 +1071,7 @@ def test_bus_force_resync_refreshes_changed_description(bus_client):
     _wire_http(a, bus_client)
     mcp = a.build()
     tool = "researcher-primary.find_papers"
-    assert asyncio.run(a._registered_tool_description(tool)) == "Search for papers"
+    assert asyncio.run(a._registered_tool_descriptions())[tool] == "Search for papers"
 
     # Re-register with the same names but a changed description for find_papers.
     bus_client.post("/v1/register", json={
@@ -1056,7 +1088,7 @@ def test_bus_force_resync_refreshes_changed_description(bus_client):
     assert "metadata" in text
     assert "find_papers" in text
     assert "+0" not in text and "-1" not in text  # not an add/remove
-    assert asyncio.run(a._registered_tool_description(tool)) == "Search for papers (v2)"
+    assert asyncio.run(a._registered_tool_descriptions())[tool] == "Search for papers (v2)"
 
 
 def test_bus_force_resync_no_refresh_when_description_unchanged(bus_client):
