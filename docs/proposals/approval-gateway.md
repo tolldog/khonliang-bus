@@ -933,10 +933,13 @@ any canonical content requires approval of a new digest, not a renewal.
   (ordered by submission time, then review ID), and ignore comments and
   pending reviews. No reviewer may have an outstanding `CHANGES_REQUESTED`,
   even from an older head. For `independent_review`
-  (`fr_khonliang-bus_656553f3`), require a surviving GitHub `APPROVED` review
-  by `khonliang-reviewer[bot]` (GitHub App ID `6423444`, user ID `374437404`)
-  on the exact current PR head SHA. The bot approves only when enabled by
-  config, the review is complete, and all findings are nit severity or
+  (`fr_khonliang-bus_656553f3`), the gateway requires a surviving GitHub
+  `APPROVED` review whose `commit_id` equals the exact current PR head SHA.
+  The reviewer's user ID must be in `policy.independent_reviewer_ids` and
+  must differ from the PR author's. Configure the allowlist with user ID
+  `374437404` (`khonliang-reviewer[bot]`, GitHub App ID `6423444`).
+  As an additional layer, the bot approves only when enabled by config,
+  the review is complete, and all findings are nit severity or
   lower. It pins `commit_id` to the reviewed head, rechecks the head before
   submitting approval, and never approves its own PRs
   ([khonliang-reviewer #87](https://github.com/tolldog/khonliang-reviewer/pull/87)).
@@ -1147,10 +1150,11 @@ that pattern are approved by Tim unchanged and all their steps finish
 successfully, with no failures or unresolved outcomes in the matching
 history, suggest the bounded rule to Tim. Rejections and narrowing in that
 history must be visible in the suggestion. Suggestions are not permissions.
-Only Tim can enable a standing approval by changing operator-owned policy.
-It produces a plan-scoped decision with `actor=policy:<rule>` and the policy
-version, bounded by the same window and execution limits. It never renews
-itself, bypasses §4 or §12.3, or escapes audit.
+A standing rule takes effect only when Tim enables it in root-owned gateway
+policy. At submit, the gateway records a plan-scoped `standing` decision
+for a matching plan with `actor=policy:<rule_id>` and the policy version,
+bounded by the same window and execution limits. It never renews itself,
+bypasses §4 or §12.3, or escapes audit.
 
 Example standing rule for feature-branch PRs:
 
@@ -1161,15 +1165,17 @@ standing_rules:
     version: 1
     repos: [khonliang-benchmark]
     pr_selector: {repo: khonliang-benchmark, head_pattern: "feat/*"}
-    deploy_target: tolltop-ai
+    deploy_target: {repo: khonliang-benchmark, host: tolltop-ai}
     agents: [benchmark-primary]
 ```
 
-The rule matches `feat/*` PRs in `khonliang-benchmark` targeting `main`.
-The gateway must still verify CI, independent review and mergeability at
-merge execution, and verify each later step's own conditions before it
-runs. Tim approves the standing rule itself through a plan before enabling
-it in policy.
+The rule matches `feat/*` PRs in `khonliang-benchmark`; the template binds
+the base to `main`. The repo must be enrolled with `required_workflow_ids`,
+`feat/` must be in `branch_namespaces`, `benchmark-primary` must be in
+`agent_allowlist`, and `deploy_targets` must map `khonliang-benchmark` to
+`tolltop-ai`. The gateway must still verify CI, independent review and
+mergeability at merge execution, and verify each later step's own
+conditions before it runs.
 
 ### Steward boundary
 
@@ -1179,9 +1185,9 @@ verifies Mattermost thread replies through the REST API, and the steward
 learns only from verified answers. This does not make the bridge an
 approval path for the gateway (§5).
 
-- Root-owned gateway policy is the single source of standing rules. The
-  steward may propose a standing rule only as a plan for Tim to approve.
-  It never writes standing rules.
+- Root-owned gateway policy is the single source of standing rules. A plan
+  from the steward or another agent only records a proposal. The steward
+  never writes rules, and only Tim can enable one by editing policy.
 - In Phase 4, put steward `set_mode` and feedback behind gateway authentication.
 - Keep the steward at `max_mode: shadow` until the Phase 4 UID split:
   same-UID tampering and bus impersonation remain possible before it.
