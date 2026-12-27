@@ -512,8 +512,11 @@ async def test_explicit_stop_suppresses_lazy_relaunch(tmp_path, monkeypatch):
     assert "a" not in bus._lazy_suppressed
 
 
-async def test_unauthenticated_register_does_not_lift_stop_suppression(tmp_path, monkeypatch):
-    """bug_khonliang-bus_7fea2171: stop → POST /v1/register → POST /v1/deregister
+@pytest.mark.parametrize("transport", ["http", "ws"])
+async def test_unauthenticated_register_does_not_lift_stop_suppression(
+    tmp_path, monkeypatch, transport,
+):
+    """bug_khonliang-bus_7fea2171: stop → register → deregister (HTTP or WS)
     must NOT let the next skill call cold-start the operator-stopped agent."""
     from fastapi.testclient import TestClient
 
@@ -541,10 +544,19 @@ async def test_unauthenticated_register_does_not_lift_stop_suppression(tmp_path,
     monkeypatch.setattr(bus, "_lazy_launch", _fake_lazy)
 
     bus.stop_agent("a")
-    assert client.post("/v1/register", json={
-        "id": "a", "callback": "http://127.0.0.1:1/x", "pid": 0,
-    }).status_code == 200
-    assert client.post("/v1/deregister", json={"id": "a"}).status_code == 200
+    if transport == "http":
+        assert client.post("/v1/register", json={
+            "id": "a", "callback": "http://127.0.0.1:1/x", "pid": 0,
+        }).status_code == 200
+        assert bus.db.get_registration("a") is not None
+        assert client.post("/v1/deregister", json={"id": "a"}).json()["status"] == "deregistered"
+    else:
+        with client.websocket_connect("/v1/agent") as ws:
+            ws.send_json({"type": "register", "id": "a", "skills": []})
+            ws.receive_json()
+            assert bus.db.get_registration("a") is not None
+            ws.send_json({"type": "deregister"})
+    assert bus.db.get_registration("a") is None
     assert "a" in bus._lazy_suppressed
 
     result = await bus.handle_request(RequestMessage(agent_id="a", operation="x"))

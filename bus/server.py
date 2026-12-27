@@ -446,7 +446,8 @@ class BusServer:
         # (fr_khonliang-bus_aa5b25cf). Counter arithmetic is atomic under asyncio.
         self._lifespan_count = 0
         # Lazy agents an operator explicitly stopped: suppressed from cold-start
-        # relaunch until a manual start or a fresh registration, so stop_agent's
+        # relaunch until a manual start_agent (a registration does NOT lift it:
+        # /v1/register is unauthenticated, bug_khonliang-bus_7fea2171), so stop_agent's
         # "intentionally down" contract holds for lazy agents too (else the next
         # skill call would immediately re-wake a maintenance-stopped worker).
         self._lazy_suppressed: set[str] = set()
