@@ -709,7 +709,7 @@ and file ownership on prod. Agents write it up and do not execute it.
 10. **Audit anchoring**: is publishing the hash-chain head to the bus plus the
     daily digest enough, or should the chain head go somewhere off-host?
 
-### Proposed resolutions (pending Tim's approval)
+### Resolutions (approved by Tim, 2026-12-26)
 
 1. **Repo placement**: Put the gateway, broker, audit writer and client in
    `tolldog/khonliang-gateway`, with an operator-only deploy path separate from
@@ -719,9 +719,16 @@ and file ownership on prod. Agents write it up and do not execute it.
    `tolldog` in operator-owned notify-bridge config. Accept chat decisions
    only as replies in the original proposal thread, from that verified
    sender, over the bridge-only socket with the proposal ID, matching digest
-   and single-use token; audit both paths and never accept omp-worker answers.
-   Rationale: Tim can decide where he already works without trusting an agent
-   or a display name.
+   and single-use token; audit both paths. Tim may also sign a conditional
+   approval in advance (for example, "merge if checks and independent review
+   pass"). omp-worker or the coordinator may trigger the covered action, but
+   the gateway approves it only after verifying Tim's signed approval and
+   independently checking the stated conditions against CI, review or test
+   evidence it reads directly for the exact action and revision. The audit
+   record links the decision to Tim's signed approval and the evidence used;
+   agent claims and omp-worker's judgment never count as approval.
+   Rationale: Tim can authorize routine follow-through without delegating
+   the approval decision to an agent.
 3. **Known-value redaction**: Disable `known-values` by default; do not load
    live secrets into the gateway. Require deny-by-default safe-field
    allowlists for credential-bearing sources and disable sources without one.
@@ -729,11 +736,18 @@ and file ownership on prod. Agents write it up and do not execute it.
 4. **Auto-approve scope**: Start with filtered allowlisted reads, declared
    non-mutating dry-runs and §6.3's narrowly preauthorized supervisor/lazy
    lifecycle actions; add only restarts of explicitly allowlisted non-core
-   staging agents, never `start` or `stop` at agent discretion. Require Tim
-   for other production mutations, irreversible changes, merges and deploys;
-   secret access or changes stay operator-only. Audit every decision and
-   execution, including automatic ones. Rationale: Routine work proceeds
-   without a prompt while consequential changes stay under Tim's control.
+   staging agents, never `start` or `stop` at agent discretion. Also
+   auto-approve actions that match the next step of an unexpired plan
+   signed by Tim: a named chain of actions with bounded targets, verifiable
+   conditions and an expiry. The gateway independently verifies the step's
+   conditions before authorizing it and records the plan ID for every
+   plan-scoped auto-approval. Actions not covered by a qualifying plan step
+   fall back to the normal rules. Production mutations, irreversible
+   changes, merges and deploys require Tim's authority, whether direct or
+   signed in advance; secret access or changes stay operator-only. Audit
+   every decision and execution, including automatic ones.
+   Rationale: Routine work proceeds without a prompt while consequential
+   changes stay under Tim's control.
 5. **Expiry default**: Keep the 48-hour default from submission, with no
    overrides initially; approval does not extend it, and work that has not
    started by expiry needs a new proposal. Rationale: Tim has time to respond
