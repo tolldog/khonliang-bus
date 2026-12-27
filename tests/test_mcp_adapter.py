@@ -12,6 +12,8 @@ from fastapi.testclient import TestClient
 
 from bus.mcp_adapter import BusMCPAdapter
 from bus.server import create_app
+from tests._mcp_compat import input_schema
+from tests._mcp_compat import tool_text as _extract_text
 
 
 @pytest.fixture
@@ -158,7 +160,7 @@ def test_bus_artifact_distill_tool_exposes_cache_args(adapter):
     tools = asyncio.run(mcp.list_tools())
     distill_tools = [t for t in tools if t.name == "bus_artifact_distill"]
     assert distill_tools, "expected bus_artifact_distill to be registered"
-    props = distill_tools[0].inputSchema.get("properties", {})
+    props = input_schema(distill_tools[0]).get("properties", {})
     for arg in ("cache", "cache_ttl_seconds"):
         assert arg in props, (
             f"{arg} missing from bus_artifact_distill schema: {sorted(props)}"
@@ -272,7 +274,7 @@ def test_bus_agent_provenance_tool_present_and_callable(adapter):
         kw in desc_lower for kw in ("canonical", "ad-hoc", "adhoc", "install")
     ), f"description missing core concept: {tool.description[:200]!r}"
     # Schema accepts an agent_id arg (string).
-    schema = tool.inputSchema
+    schema = input_schema(tool)
     assert "agent_id" in schema.get("properties", {})
 
 
@@ -294,7 +296,7 @@ def test_bus_diagnose_tool_present_and_callable(adapter):
     assert any(
         kw in desc_lower for kw in ("crashed", "wedged", "verdict", "diagnose", "probe")
     ), f"description missing core concept: {tool.description[:200]!r}"
-    schema = tool.inputSchema
+    schema = input_schema(tool)
     assert "agent_id" in schema.get("properties", {})
     assert "detail" in schema.get("properties", {})
 
@@ -318,7 +320,7 @@ def test_bus_welcome_tool_present_and_callable(adapter):
         kw in desc_lower
         for kw in ("cold-start", "platform", "agents", "discovery", "welcome")
     ), f"description missing core concept: {tool.description[:200]!r}"
-    schema = tool.inputSchema
+    schema = input_schema(tool)
     assert "detail" in schema.get("properties", {})
 
 
@@ -888,6 +890,38 @@ def test_bus_refresh_skills_tool_reports_added(bus_client):
     assert "+1" in text
 
 
+async def test_bus_refresh_skills_notifies_subscribed_client_over_protocol(bus_client):
+    """End to end on mcp 2.x: a 2026-07-28 client listening for tool changes
+    gets an event when bus_refresh_skills adds a skill, and its next
+    tools/list includes the new tool."""
+    pytest.importorskip("mcp.server.mcpserver")
+    import anyio
+    from mcp import Client
+
+    a = BusMCPAdapter("http://testserver")
+    _wire_http(a, bus_client)
+    mcp = a.build()
+    bus_client.post("/v1/register", json={
+        "id": "researcher-primary",
+        "callback": "http://localhost:9001",
+        "pid": 1,
+        "version": "0.7.0",
+        "skills": [
+            {"name": "find_papers", "description": "Search for papers"},
+            {"name": "synergize", "description": "Classify concepts"},
+            {"name": "brand_new", "description": "Freshly added"},
+        ],
+    })
+    async with Client(mcp, mode="auto") as client:
+        async with client.listen(tools_list_changed=True) as sub:
+            await client.call_tool("bus_refresh_skills", {})
+            with anyio.fail_after(5):
+                event = await sub.__anext__()
+            assert type(event).__name__ == "ToolsListChanged"
+        names = {t.name for t in (await client.list_tools()).tools}
+    assert "researcher-primary.brand_new" in names
+
+
 class _StubSession:
     """Tracks send_tool_list_changed calls for notification tests."""
     def __init__(self):
@@ -927,16 +961,25 @@ async def test_notify_list_changed_tolerates_missing_method(adapter):
     await adapter._notify_list_changed(_Ctx())
 
 
-def _extract_text(result) -> str:
-    if isinstance(result, tuple) and len(result) == 2:
-        meta = result[1]
-        if isinstance(meta, dict) and "result" in meta:
-            return str(meta["result"])
-    if isinstance(result, list) and result:
-        first = result[0]
-        if hasattr(first, "text"):
-            return first.text
-    return str(result)
+@pytest.mark.asyncio
+async def test_notify_list_changed_publishes_to_subscriptions(adapter):
+    """mcp 2.x delivers list_changed to 2026-07-28+ clients only through
+    ``subscriptions/listen``, so the adapter must also publish via the
+    Context's ``notify_tools_changed`` when it exists."""
+    adapter.build()
+    session = _StubSession()
+    published: list[int] = []
+
+    class _Ctx:
+        def __init__(self, sess):
+            self.session = sess
+
+        async def notify_tools_changed(self):
+            published.append(1)
+
+    assert await adapter._notify_list_changed(_Ctx(session)) is True
+    assert session.notify_calls == 1
+    assert published == [1]
 
 
 # -- bus_force_resync (fr_khonliang-bus_20f98355) --
@@ -1028,7 +1071,7 @@ def test_bus_force_resync_refreshes_changed_description(bus_client):
     _wire_http(a, bus_client)
     mcp = a.build()
     tool = "researcher-primary.find_papers"
-    assert a._registered_tool_description(tool) == "Search for papers"
+    assert asyncio.run(a._registered_tool_descriptions())[tool] == "Search for papers"
 
     # Re-register with the same names but a changed description for find_papers.
     bus_client.post("/v1/register", json={
@@ -1045,7 +1088,7 @@ def test_bus_force_resync_refreshes_changed_description(bus_client):
     assert "metadata" in text
     assert "find_papers" in text
     assert "+0" not in text and "-1" not in text  # not an add/remove
-    assert a._registered_tool_description(tool) == "Search for papers (v2)"
+    assert asyncio.run(a._registered_tool_descriptions())[tool] == "Search for papers (v2)"
 
 
 def test_bus_force_resync_no_refresh_when_description_unchanged(bus_client):
@@ -1478,7 +1521,7 @@ def test_skill_proxy_exposes_mcp_timeout_in_schema(adapter):
     tools = asyncio.run(mcp.list_tools())
     skill_tools = [t for t in tools if t.name == "researcher-primary.find_papers"]
     assert skill_tools, "expected the skill-proxy tool to be registered"
-    schema = skill_tools[0].inputSchema
+    schema = input_schema(skill_tools[0])
     props = schema.get("properties", {})
     assert "mcp_timeout" in props, (
         f"mcp_timeout missing from skill-proxy schema: {sorted(props)}"
@@ -1810,7 +1853,7 @@ def test_flow_proxy_exposes_mcp_timeout_in_schema():
     tools = asyncio.run(mcp.list_tools())
     flow_tools = [t for t in tools if t.name == "evaluate_spec"]
     assert flow_tools, "expected the flow-proxy tool to be registered"
-    props = flow_tools[0].inputSchema.get("properties", {})
+    props = input_schema(flow_tools[0]).get("properties", {})
     assert "mcp_timeout" in props, (
         f"mcp_timeout missing from flow-proxy schema: {sorted(props)}"
     )

@@ -18,6 +18,7 @@ import pytest
 from bus.db import BusDB
 from bus.mcp_adapter import BusMCPAdapter
 from bus.server import BusServer, bus_self_skill_names, load_bus_self_welcome
+from tests._mcp_compat import tool_text
 
 
 def _adapter() -> BusMCPAdapter:
@@ -129,7 +130,7 @@ def test_bus_welcome_bus_entry_present_with_zero_agents(tmp_path):
 async def test_bus_skills_for_bus_returns_catalog():
     a = _adapter()
     result = await a.mcp.call_tool("bus_skills", {"agent_id": "bus"})
-    text = result[1]["result"]
+    text = tool_text(result)
 
     assert "no skills registered" not in text
     # Every declared bus tool shows up in the rendered catalog.
@@ -148,7 +149,7 @@ async def test_bus_skills_bus_handles_whitespace_only_description():
         return ""
 
     result = await a.mcp.call_tool("bus_skills", {"agent_id": "bus"})  # must not raise
-    assert "bus_blankdesc" in result[1]["result"]
+    assert "bus_blankdesc" in tool_text(result)
 
 
 @pytest.mark.asyncio
@@ -246,7 +247,7 @@ async def test_bus_skills_bus_excludes_agent_named_bus_worker():
     a._registered_tools.add("bus_worker.do_thing")
 
     result = await a.mcp.call_tool("bus_skills", {"agent_id": "bus"})
-    text = result[1]["result"]
+    text = tool_text(result)
 
     assert "bus_worker.do_thing" not in text
     assert "bus_welcome" in text  # real bus tools still present

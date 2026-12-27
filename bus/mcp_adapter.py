@@ -1,6 +1,6 @@
 """Bus-MCP adapter — makes the bus the single MCP Claude connects to.
 
-A thin FastMCP bridge that:
+A thin MCP server bridge (``MCPServer`` on mcp 2.x, ``FastMCP`` on 1.x) that:
   1. On startup: fetches registered agents + skills from the bus
   2. Generates @mcp.tool() for each skill (namespaced: agent_id.skill_name)
   3. Generates @mcp.tool() for each validated collaborative flow
@@ -41,7 +41,14 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from mcp.server.fastmcp import Context, FastMCP
+
+try:  # mcp 2.x renamed FastMCP to MCPServer; same tool add/remove/list API.
+    from mcp.server.mcpserver import Context, MCPServer
+except ModuleNotFoundError as exc:  # mcp 1.x (kept for envs that still pin mcp<2)
+    if exc.name != "mcp.server.mcpserver":
+        raise  # a real missing dependency inside mcp 2.x, not a 1.x install
+    from mcp.server.fastmcp import Context
+    from mcp.server.fastmcp import FastMCP as MCPServer
 
 from bus.response_envelope import (
     build_response_envelope,
@@ -203,7 +210,7 @@ class BusMCPAdapter:
             self._http = httpx.Client(timeout=_timeout)
             self._async_http = httpx.AsyncClient(timeout=_timeout)
         self._closed = False
-        self.mcp = FastMCP("khonliang-bus")
+        self.mcp = MCPServer("khonliang-bus")
         self._registered_tools: set[str] = set()
         # Subset of _registered_tools that are collaborative-flow tools (not
         # agent skills). Tracked explicitly so refresh_skills reconciles skill
@@ -218,7 +225,7 @@ class BusMCPAdapter:
         # can't reliably identify an agent's tools during a scoped resync.
         self._skill_routes: dict[str, tuple[str, str]] = {}
 
-    def build(self) -> FastMCP:
+    def build(self) -> MCPServer:
         """Fetch bus state and generate MCP tools. Call once before run."""
         self._register_bus_tools()
         self._register_skill_tools()
@@ -250,10 +257,11 @@ class BusMCPAdapter:
         is the single backstop guaranteeing the client never receives an
         over-limit name (no matter the surface that produced it).
         """
-        try:
-            names = list(self.mcp._tool_manager._tools.keys())
-        except Exception:
-            names = list(self._registered_tools)
+        # The server's only public listing (``list_tools``) is async and this
+        # runs from sync ``build()``, so read the tool manager's public
+        # ``list_tools()`` (present on mcp 1.x and 2.x) through the private
+        # ``_tool_manager`` handle. No public sync accessor exists.
+        names = [t.name for t in self.mcp._tool_manager.list_tools()]
         over = sorted(
             n for n in names
             if len(self._mcp_tool_prefix) + len(n) > MCP_TOOL_NAME_LIMIT
@@ -1442,11 +1450,12 @@ class BusMCPAdapter:
             for s in (skills or []):
                 tn = self._fit_tool_name(f"{prefix}{s['name']}")
                 want_desc[tn] = s.get("description", "") or f"{agent_id} skill: {s['name']}"
+            registered_desc = await self._registered_tool_descriptions()
             for tool_name in sorted(unchanged):
                 want = want_desc.get(tool_name)
                 if want is None:
                     continue  # not in /v1/skills payload; leave as-is
-                have = self._registered_tool_description(tool_name)
+                have = registered_desc.get(tool_name)
                 if have is None or have == want:
                     continue
                 try:
@@ -1472,21 +1481,35 @@ class BusMCPAdapter:
 
     async def _notify_list_changed(self, ctx: Context) -> bool:
         """Fire MCP ``notifications/tools/list_changed`` to the active session.
-        Returns True iff the notification was sent.
+        Returns True iff the session send or the subscription publish succeeded;
+        neither confirms a client received it (a 2026-07-28 client with no open
+        ``subscriptions/listen`` stream gets nothing).
 
         Best-effort: some transports / clients don't support the notification,
         and the session may not expose ``send_tool_list_changed`` on all
         library versions. A failure here is not fatal to the overall
         lifecycle op; log and continue.
         """
+        sent = False
         try:
             send = getattr(ctx.session, "send_tool_list_changed", None)
             if send is not None:
                 await send()
-                return True
+                sent = True
         except Exception as e:
             logger.warning("tools/list_changed notification failed: %s", e)
-        return False
+        # mcp 2.x: 2026-07-28+ clients receive change notifications only via
+        # their ``subscriptions/listen`` stream (the session copy above is
+        # dropped for them), so also publish on the server's subscription bus.
+        # mcp 1.x Context has no such method.
+        publish = getattr(ctx, "notify_tools_changed", None)
+        if publish is not None:
+            try:
+                await publish()
+                sent = True
+            except Exception as e:
+                logger.warning("tools/list_changed subscription publish failed: %s", e)
+        return sent
 
     def _fit_tool_name(self, raw_name: str) -> str:
         """Return an exposed tool name guaranteed to fit the 64-char API limit.
@@ -1521,18 +1544,12 @@ class BusMCPAdapter:
         keep = max(0, budget - len(suffix))
         return (raw_name[:keep] + suffix)[:budget]
 
-    def _registered_tool_description(self, tool_name: str) -> str | None:
-        """Best-effort read of a registered tool's current description.
+    async def _registered_tool_descriptions(self) -> dict[str, str | None]:
+        """Registered tool name -> current description, from one listing.
 
-        Reads FastMCP's tool registry (private API) so a resync can detect a
-        description change on an unchanged tool name. Returns None when the tool
-        isn't registered or the registry internals aren't accessible.
+        Lets a resync detect a description change on an unchanged tool name.
         """
-        try:
-            tool = self.mcp._tool_manager._tools.get(tool_name)
-        except Exception:
-            return None
-        return getattr(tool, "description", None) if tool is not None else None
+        return {tool.name: tool.description for tool in await self.mcp.list_tools()}
 
     def _register_one_skill(self, agent_id: str, skill_name: str) -> bool:
         """Register one skill tool. Returns True iff it was newly registered.

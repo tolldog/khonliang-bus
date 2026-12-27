@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from bus import webhook_install as wi
 from bus.mcp_adapter import BusMCPAdapter
 from bus.server import create_app
+from tests._mcp_compat import tool_text
 
 CANONICAL_URL = "https://example.test/v1/webhooks/github"
 DEFAULT_SECRET = "test-secret-value"
@@ -537,8 +538,7 @@ def _adapter() -> BusMCPAdapter:
 
 async def _call(adapter: BusMCPAdapter, name: str, args: dict) -> str:
     result = await adapter.mcp.call_tool(name, args)
-    # FastMCP returns (content_list, {"result": <tool return>}).
-    return result[1]["result"]
+    return tool_text(result)
 
 
 def test_all_six_webhook_tools_register():
