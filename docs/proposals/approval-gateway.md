@@ -1431,7 +1431,7 @@ Use `--no-ext-diff` and `--no-textconv` where applicable.
 
 | Tier 1 backend | What is isolated | What is not |
 |---|---|---|
-| `systemd` | Host process visibility, filesystem writes outside the workspace and private scratch space, and local socket access; resource and runtime limits; no IP access unless the check opts into outbound network, which still denies host and private destinations | Runs as the same uid as the agent and relies on systemd namespacing, not a separate Unix identity; can read the workspace and can exfiltrate its contents when outbound networking is enabled |
+| `systemd` | Hides host processes and configured filesystem sockets, limits filesystem writes and resources, and uses a private network namespace unless the check opts into outbound networking. With outbound networking, IP access to host and private destinations is still denied. | Runs as the same uid as the agent and relies on systemd namespacing, not a separate Unix identity. Network-enabled checks can reach host abstract Unix sockets and exfiltrate workspace contents. See §13.3 for limits of filesystem socket discovery. |
 | `none` | Scrubbed environment and timeout only | Runs the canned argv directly as the calling user; no filesystem, process, network or resource isolation. Log a clear one-time warning that Tier 1 is not isolated. |
 
 Choose `check_backend: systemd` or `check_backend: none` explicitly.
@@ -1468,7 +1468,8 @@ supply free-form args:
 
 - `pytest`: paths resolving inside the workspace, `-k <expr>` with an
   expression not beginning with `-`, and `-x`.
-- `act-pretest`: `-j <job>`, where the job matches `[A-Za-z0-9_-]+`.
+- `act-pretest`: `-j <job>`, where the job matches `[A-Za-z0-9_-]+`;
+  defaults to `-j test`.
 
 A `run` workspace must resolve beneath the configured workspace root
 (default `/opt/khonliang/workspaces`), be owned by `khonliang`, and be a Git
@@ -1520,9 +1521,11 @@ to accommodate a check.
 | `PrivatePIDs=yes`, `ProtectProc=invisible` | Keep host processes out of the check's PID and `/proc` view, including other processes using the same uid. |
 | `PrivateTmp=yes`, `ProtectSystem=strict`, `ProtectHome=tmpfs` | Give the check private scratch space, make the system read-only, and hide real home directories and their credentials. |
 | `TemporaryFileSystem=/opt/khonliang:ro`, `BindPaths=<workspace>`, `BindReadOnlyPaths=<workspace>/.git` | Hide sibling workspaces and the source repo's gitdir; make only the selected worktree writable outside private scratch space. The read-only `.git` file prevents the check from repointing the worktree at another gitdir. |
-| `InaccessiblePaths=/etc/khonliang-gateway /etc/khonliang-sandbox /run /var/lib/khonliang-gateway /var/lib/khonliang-gw-broker` | Hide policy, gateway/broker state and host runtime sockets. For `network: true`, bind the operator-configured `sandbox_resolv_conf` read-only over `/etc/resolv.conf` so DNS does not depend on the host's resolver configuration. |
-| `RestrictAddressFamilies=AF_INET AF_INET6`, `IPAddressDeny=localhost link-local multicast` and configurable `deny_networks`; add `IPAddressDeny=any` for `network: false` | Disallow Unix sockets and netlink. Even with outbound internet enabled, deny host interface addresses and private networks. Defaults include all host interface addresses, RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), `100.64.0.0/10`, `fc00::/7`, and link-local. |
-| `MemoryMax`, `CPUQuota`, `TasksMax`, `RuntimeMaxSec=timeout_s` | Bound memory, CPU, process count and runtime, including child processes. |
+| `InaccessiblePaths` for gateway and sandbox policy, gateway/broker state, `/var/snap`, and discovered host socket files; hide `/run` with `InaccessiblePaths` or a read-only tmpfs | Keep host filesystem sockets out of the check. `PrivateTmp` and the `/opt/khonliang` tmpfs also mask host socket paths. The runner scans `socket_scan_roots` at startup and on SIGHUP and adds the socket files it finds to `InaccessiblePaths`. |
+| Both network modes: `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6` | Allow Unix and IP sockets; block netlink. |
+| `network: false`: `PrivateNetwork=yes`, no `IPAddressDeny` | Give the check private loopback and an isolated abstract Unix socket namespace, with no host interfaces or outbound IP access. |
+| `network: true`: `IPAddressDeny=localhost` plus configurable `deny_networks` and host interface addresses | Permit outbound network while denying host loopback and interface addresses. Default denied ranges include RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), `100.64.0.0/10`, `fc00::/7`, and link-local. Bind the operator-configured `sandbox_resolv_conf` read-only over `/etc/resolv.conf`. |
+| `MemoryMax`, `CPUQuota`, `TasksMax`, `RuntimeMaxSec=timeout_s` | Bound memory, CPU, tasks and runtime for the unit and its children. `TasksMax` counts processes and threads; example limits are 1,024 for `pytest`, 2,048 for `act-pretest`, and 512 for `venv_setup`. |
 | Only `PATH`, `HOME`, `LANG`, `TMPDIR` in the configured command environment; use a private `HOME` such as `/tmp/home` | Do not inherit credentials or agent settings; give tools writable home and temporary directories without exposing the account's real home. |
 
 Loopback denial alone does not protect services bound to host interfaces:
@@ -1533,6 +1536,14 @@ denials, but not the need to isolate the other services. A `network: true`
 check refuses to start unless `sandbox_resolv_conf` is configured. The file
 must list resolvers outside `deny_networks`, such as public resolvers, that
 are reachable under the sandbox's deny policy.
+
+A `network: true` check shares the host network namespace, so it can reach
+host abstract Unix sockets. Socket files under `socket_scan_roots` created
+after discovery may be reachable until the runner rescans on SIGHUP;
+rescanning updates subsequent units, not those already running. Tests
+that need to bind and use loopback fail with `network: true`. If they need
+dependencies from the internet, run `venv_setup` first, then run `pytest`
+with `network: false` to use the private loopback.
 
 For the tolltop-ai `act-pretest` check, the read-only toolchain includes
 `/usr/local/bin/act`, `/usr/local/bin/act-pretest`, the cache seed at
