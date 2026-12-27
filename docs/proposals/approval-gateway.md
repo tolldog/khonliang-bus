@@ -234,7 +234,12 @@ and single-use tokens held by that bridge would be forgeable by agents
 before the Phase 4 per-agent uid split. Do not use either mechanism.
 The bus and omp-worker answer tool are not approval paths. Do not use
 interactive approval buttons: bridge button callbacks are forgeable
-(`bug_khonliang-omp_4ff1d540`). Accepted approval paths:
+(`bug_khonliang-omp_4ff1d540`). Mattermost server integrity is part of the
+approval trust base. Mattermost runs on the gateway host (`127.0.0.1:8065`
+behind the configured HTTPS endpoint); loopback alone does not isolate it
+from local agents. The chat path is staging-grade until the Phase 4
+Mattermost revocations and acceptance checks pass (§10); use CLI approval
+for production authority before then. Accepted approval paths:
 
 1. **Local CLI** run by an approver uid: `khonliang-gateway show <id>` prints
    the full normalized request (the ops, the rendered before/after diff,
@@ -244,23 +249,32 @@ interactive approval buttons: bridge button callbacks are forgeable
    Agent uids (`omp`, `khonliang`, `khonliang-gw`) can never be approvers.
 2. **Mattermost thread reply:** on startup and every 60 s, the gateway polls
    the threads of its own recorded prompt posts directly through the
-   authenticated Mattermost API over HTTPS. Accept only a reply whose API
-   `user_id` matches Tim's immutable configured ID and whose `root_id`
-   matches a recorded root in the configured channel. Verify that the
-   root is a top-level post authored by the configured gateway bot and
-   still exists unedited; the reply must be in the same channel, created
-   strictly after the root, not edited or deleted, and not previously
-   consumed. Mattermost's authentication of Tim's post is the proof; the
-   reply's visible name, mentions or quoted IDs are not authority. Use the
-   persisted root binding for the proposal or the plan ID, window and digest
-   (§12.5). Store the reply post ID durably and consume it atomically with
-   the decision (§12.8); the gateway answers in-thread after commit. A
-   replay cannot apply a second decision. No callback or token is involved.
+   authenticated Mattermost API over HTTPS. Read every page of each eligible
+   recorded thread before processing the poll; process replies in ascending
+   Mattermost `create_at`, then post ID order. Do not process a partial poll.
+   An eligible root is a recorded, unedited top-level post that still exists
+   in the configured channel and was authored by the configured gateway bot.
+   Ignore the bot's own acknowledgments and state updates. A decision reply
+   must be in that same channel with `root_id` equal to the eligible root's
+   post ID, created strictly after that root, not edited or deleted, and have
+   an API `user_id` equal to Tim's immutable configured ID. Require an empty
+   `type` and reject posts with any of `props.from_webhook`, `props.from_bot`,
+   `props.from_plugin`, `props.override_username` or `props.override_icon_url`
+   present, even if false or empty. Automation can post under its creator's
+   user ID; matching the ID alone is insufficient. Mattermost's authentication
+   of a qualifying post is the proof; visible names, mentions and quoted IDs
+   are not authority. Use the persisted root binding for the proposal or plan
+   ID, window and digest (§12.5). Durably record `applied` or `rejected:<rule>`
+   for each processed reply to an eligible root (§12.8). Never re-evaluate a
+   processed ID, including rejected replies. Answer once in-thread after
+   commit, with a safe rule-specific reason on rejection. No callback or token
+   is involved.
 
 For a standalone proposal, the complete reply is `approve` or `reject` with
 an optional `: note` suffix on `reject`. CLI approval names the digest
 explicitly; chat approval binds the digest stored with the root. In either
-case a mismatch is ignored and logged. Expiry needs no authentication.
+case a mismatch cannot authorize a decision and is logged. Expiry needs no
+authentication.
 
 Proposer feedback: the client returns `{proposal_id, state}` right away. The
 proposer polls `khonliang-gateway status <id>`, which returns full detail only
@@ -582,7 +596,7 @@ CREATE TABLE transitions (                     -- state machine; one row per sta
   to_state         TEXT NOT NULL,              -- proposed|pending_approval|auto_approved|approved|rejected|
                                                -- rejected_by_policy|expired|stale|executing|
                                                -- succeeded|failed|conflict|outcome_unknown
-  actor            TEXT NOT NULL,              -- policy:<rule>|uid:<n>|bridge:<id>|gateway
+  actor            TEXT NOT NULL,              -- policy:<rule>|uid:<n>|mattermost:<tim-user-id>/<post_id>|gateway
   detail_json      TEXT NOT NULL DEFAULT '{}', -- filtered: exit code, duration, capped output, backup_id
   prev_hash        TEXT NOT NULL,
   hash             TEXT NOT NULL
@@ -675,6 +689,14 @@ output is capped in `detail_json`.
    sudo and journal group membership, end existing sessions, move config
    ownership to `khonliang-gw`, make policy/helpers/units root-owned, separate
    runtime data from config, remove the bus lifecycle routes from TCP.
+   For Mattermost approval, isolate the database, server config and `mmctl`
+   local-mode socket from agent uids. Revoke agent-held system-admin and
+   impersonation-capable tokens. Disable plugins that copy posts under other
+   users' identities, and remove `system_admin`, `manage_others_bots` and
+   permission to create tokens for others from both agent bots and the
+   gateway bot. Remove Tim-owned incoming/outgoing webhooks and slash
+   commands that can post to the approval channel, or lock them to other
+   channels.
    **Acceptance check**, run once after Phase 4:
    - an agent's direct write to a gateway-managed config file fails;
    - an unapproved `config_edit` proposal does not change the file;
@@ -688,6 +710,15 @@ output is capped in `detail_json`.
    - `gateway read journal:tabbyapi` returns useful lines, with neither key
      present (checked by a fixture-based test plus a manual check by Tim,
      since agents must not see the real keys);
+   - verify that agent uids cannot write Mattermost's DB or server config or
+     connect to the `mmctl` local-mode socket; inventory agent-held tokens to
+     confirm none grant system-admin or impersonation capability. Confirm no
+     post-copying plugins are enabled and neither agent bots nor the gateway
+     bot has `system_admin`, `manage_others_bots` or permission to create
+     tokens for others. Inventory Tim's incoming/outgoing webhooks and slash
+     commands and confirm that none can post to the approval channel, or that
+     they are channel-locked elsewhere. A normal Tim reply can authorize the
+     recorded decision; a reply marked as automated cannot;
    - an inventory of privileged routes agents can still call is done, and
      each is disabled or operator-only. It includes the bus webhook mutators,
      which use stored tokens behind unauthenticated bus routes when enabled.
@@ -974,8 +1005,8 @@ eligible to receive a decision. Show those fields and the window deadline
 in the prompt. Issue a new plan prompt after renewal or narrowing if the
 effective plan can still accept decisions, so Tim can revoke it in the
 current window's thread. The writer verifies the binding, current
-state and window eligibility, and atomically records the consumed reply post
-ID and the decision. Neither bus events nor bridge or omp-worker messages
+state and window eligibility. It atomically records the post outcome and,
+if applied, the decision. Neither bus events nor bridge or omp-worker messages
 authorize a plan. Persist Tim's authenticated decision with digest, window,
 actor, channel and filtered note. Execution requires that record plus fresh
 gateway evidence.
@@ -986,8 +1017,10 @@ list of exact step IDs and maps to `narrow`; optional notes are filtered
 before persistence. Only renewal prompts accept `renew`, and they accept
 no other decision. Plan prompts accept the other replies only when the
 plan is in a state that permits them. The gateway answers in-thread with
-the result or a safe validation error; it does not interpret reactions,
-buttons or text outside the reply grammar as decisions.
+the result or a safe validation error once; it does not interpret reactions,
+buttons or text outside the reply grammar as decisions. A rejected reply
+such as an ineligible `drop deploy` is final for that post ID, even if the
+plan later reaches a state that would accept the same command in a new post.
 
 Tim may `approve`, `reject`, or `narrow` an undecided plan. Narrowing in the
 first slice is removal of steps, not editing parameters: remove the selected
@@ -1112,7 +1145,7 @@ transactions with foreign keys enabled.
 ```sql
 CREATE TABLE audit_chain (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
-  entry_kind TEXT NOT NULL CHECK (entry_kind IN ('transition','plan_event','plan_template')),
+  entry_kind TEXT NOT NULL CHECK (entry_kind IN ('transition','plan_event','plan_template','chat_reply')),
   record_hash TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL
 );
 CREATE TABLE plan_templates (
@@ -1169,9 +1202,19 @@ CREATE TABLE consumed_chat_posts (
   post_id TEXT PRIMARY KEY,
   root_post_id TEXT NOT NULL REFERENCES chat_prompts(root_post_id),
   author_user_id TEXT NOT NULL, post_created_at REAL NOT NULL, consumed_at REAL NOT NULL,
+  outcome TEXT NOT NULL,
+  audit_seq INTEGER NOT NULL UNIQUE REFERENCES audit_chain(seq),
   plan_decision_id TEXT UNIQUE REFERENCES plan_decisions(decision_id),
   proposal_transition_seq INTEGER UNIQUE REFERENCES transitions(seq),
-  CHECK ((plan_decision_id IS NULL) <> (proposal_transition_seq IS NULL))
+  CHECK ((outcome = 'applied' AND
+          ((plan_decision_id IS NULL) <> (proposal_transition_seq IS NULL)))
+      OR (substr(outcome, 1, 9) = 'rejected:' AND length(outcome) > 9 AND
+          plan_decision_id IS NULL AND proposal_transition_seq IS NULL))
+);
+CREATE TABLE chat_reply_responses (
+  post_id TEXT PRIMARY KEY REFERENCES consumed_chat_posts(post_id),
+  state TEXT NOT NULL CHECK (state IN ('pending','sending','sent','outcome_unknown')),
+  response_post_id TEXT UNIQUE
 );
 CREATE TABLE plan_step_requests (
   plan_id TEXT NOT NULL, step_id TEXT NOT NULL, request_key TEXT NOT NULL,
@@ -1214,7 +1257,7 @@ CREATE TABLE plan_events (
 
 `audit_chain` is the single sequence allocator and hash chain for §8 and
 plans. Allocate a global `seq` in the same writer transaction as each
-proposal transition, catalog registration or plan event. Write the
+proposal transition, catalog registration, plan event or processed chat reply. Write the
 corresponding `transitions.seq` or `plan_events.seq` explicitly from that
 allocation. Canonicalize the typed audit record and hash it into `record_hash`;
 plan events include hashes of all immutable rows they record in `detail_json`.
@@ -1241,13 +1284,20 @@ are never reclaimed.
 Register a prompt only after Mattermost returns its bot-authored root post ID;
 an unrecorded root cannot authorize anything. The writer checks that the
 prompt's digest matches the immutable proposal or plan row, and that the
-reply and resulting decision belong to the prompt's exact target and purpose.
-Insert into `consumed_chat_posts` in the same writer transaction as the
-plan decision or standalone proposal transition. A duplicate post ID aborts
-a second decision; it may return the recorded result. Bind plan chat evidence
-into the corresponding `plan_events` entry and standalone chat evidence into
-the `transitions` detail so the global audit chain covers it. Window opening,
-supersession and reminder deduplication are durable. At submit, reuse a
+reply and any resulting decision belong to the exact target and purpose.
+For every processed reply to an eligible root, insert into
+`consumed_chat_posts` with a `chat_reply` audit-chain entry and a pending
+response in one writer transaction. For `applied`, also commit the plan
+decision or proposal transition in that transaction; use
+`mattermost:<tim-user-id>/<post_id>` for its actor. Otherwise record
+`rejected:<rule>` using a stable rejection rule ID, without a decision or
+raw reply text. Existing post IDs are skipped without revalidation regardless
+of outcome. The response worker claims the pending response before posting
+and uses the reply's post ID as a correlation value in the gateway bot's
+response metadata. On restart, reconcile an ambiguous send from the bot's
+thread posts; retry only with proof it was not posted. Never send a second
+notice for a recorded response. Window opening, supersession and reminder
+deduplication are durable. At submit, reuse a
 `submit_key` only for the same proposer and digest; a mismatch is an error.
 
 CLI commands are under `khonliang-gateway`; JSON bodies are supplied through
