@@ -3595,12 +3595,13 @@ def create_app(
     config: dict[str, Any] | None = None,
     *,
     bus_token: str | None = None,
+    control_token: str | None = None,
 ) -> FastAPI:
     """Build the bus app.
 
     ``bus_token`` gates the agent lifecycle routes (see ``bus/auth.py``).
-    Without it (None or empty) those routes answer 503: they never run
-    unauthenticated.
+    Without it (None or empty) those routes answer 503. A distinct optional
+    ``control_token`` authorizes only start, stop and restart.
     Kept out of ``config`` so the secret never sits in ``BusServer.config``.
     """
     db = BusDB(db_path)
@@ -3690,20 +3691,32 @@ def create_app(
     # TCP and UDS alike. GET /v1/install stays open: deploy polls it as a
     # readiness probe.
 
-    def require_bus_token(authorization: str | None = Header(default=None)) -> None:
+    def check_lifecycle_token(authorization: str | None, *, agent_id: str | None = None) -> None:
         if not bus_token:
             raise HTTPException(
                 status_code=503,
                 detail="lifecycle routes disabled: bus started without a token",
             )
-        if not bearer_matches(authorization, bus_token):
-            raise HTTPException(
-                status_code=401,
-                detail="bus token required (Authorization: Bearer <token>)",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+        if bearer_matches(authorization, bus_token):
+            return
+        if agent_id is not None and bearer_matches(authorization, control_token):
+            if bus.db.get_installed_agent(agent_id) is None:
+                raise HTTPException(status_code=404, detail="agent not installed")
+            return
+        raise HTTPException(
+            status_code=401,
+            detail="bus token required (Authorization: Bearer <token>)",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    def require_bus_token(authorization: str | None = Header(default=None)) -> None:
+        check_lifecycle_token(authorization)
+
+    def require_control_token(agent_id: str, authorization: str | None = Header(default=None)) -> None:
+        check_lifecycle_token(authorization, agent_id=agent_id)
 
     lifecycle_auth = [Depends(require_bus_token)]
+    control_auth = [Depends(require_control_token)]
 
     @app.post("/v1/install", dependencies=lifecycle_auth)
     def install(req: InstallRequest):
@@ -3717,15 +3730,15 @@ def create_app(
     def list_installed():
         return bus.db.get_installed_agents()
 
-    @app.post("/v1/install/{agent_id}/start", dependencies=lifecycle_auth)
+    @app.post("/v1/install/{agent_id}/start", dependencies=control_auth)
     def start(agent_id: str):
         return bus.start_agent(agent_id)
 
-    @app.post("/v1/install/{agent_id}/stop", dependencies=lifecycle_auth)
+    @app.post("/v1/install/{agent_id}/stop", dependencies=control_auth)
     def stop(agent_id: str):
         return bus.stop_agent(agent_id)
 
-    @app.post("/v1/install/{agent_id}/restart", dependencies=lifecycle_auth)
+    @app.post("/v1/install/{agent_id}/restart", dependencies=control_auth)
     def restart(agent_id: str):
         return bus.restart_agent(agent_id)
 

@@ -89,6 +89,27 @@ def test_authenticated_lifecycle_round_trip(app):
     assert r.status_code == 200 and r.json()["status"] == "uninstalled"
 
 
+def test_mcp_control_token_cannot_change_installed_commands(tmp_path):
+    app = create_app(db_path=str(tmp_path / "control.db"), bus_token=TEST_BUS_TOKEN,
+                     control_token="test-control")
+    deploy = TestClient(app, headers=BUS_AUTH)
+    mcp = TestClient(app, headers={"Authorization": "Bearer test-control"})
+
+    assert mcp.post("/v1/install", json=INSTALL_BODY).status_code == 401
+    command = str(tmp_path / "missing-command")
+    assert deploy.post("/v1/install", json={**INSTALL_BODY, "command": command}).status_code == 200
+    assert mcp.delete("/v1/install/auth-agent").status_code == 401
+    assert [agent["id"] for agent in mcp.get("/v1/install").json()] == ["auth-agent"]
+    for op in ("start", "stop", "restart"):
+        assert mcp.post(f"/v1/install/auth-ghost/{op}").status_code == 404
+        response = mcp.post(f"/v1/install/auth-agent/{op}")
+        assert response.status_code == 200
+        if op == "stop":
+            assert response.json()["status"] == "stopped"
+        else:
+            assert command in response.json()["error"]
+
+
 def test_bearer_scheme_is_case_insensitive(app):
     c = TestClient(app)
     r = c.post("/v1/install", json=INSTALL_BODY,

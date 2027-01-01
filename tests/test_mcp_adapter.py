@@ -735,9 +735,17 @@ def test_bus_restart_agent(adapter):
 # that requires its token.
 
 def _token_bus_adapter(tmp_path, bus_token: str | None) -> BusMCPAdapter:
-    app = create_app(db_path=str(tmp_path / "token-bus.db"), bus_token=TEST_BUS_TOKEN)
+    app = create_app(db_path=str(tmp_path / "token-bus.db"), bus_token=TEST_BUS_TOKEN,
+                     control_token="test-mcp-control")
+    client = TestClient(app)
+    client.post("/v1/install", headers={"Authorization": f"Bearer {TEST_BUS_TOKEN}"}, json={
+        "id": "installed-for-mcp",
+        "agent_type": "test",
+        "command": "unused",
+        "args": [],
+    }).raise_for_status()
     a = BusMCPAdapter("http://testserver", bus_token=bus_token)
-    _wire_http(a, TestClient(app))
+    _wire_http(a, client)
     return a
 
 
@@ -752,10 +760,10 @@ def test_lifecycle_tools_without_token_report_401(tmp_path, tool, op):
     assert text.strip() == f"error[{op}]: bus token required (Authorization: Bearer <token>)"
 
 
-def test_lifecycle_tools_with_token_reach_bus(tmp_path):
-    mcp = _token_bus_adapter(tmp_path, TEST_BUS_TOKEN).build()
-    text = _extract_text(asyncio.run(mcp.call_tool("bus_start_agent", {"agent_id": "ghost"})))
-    assert text.strip() == "ghost: start not installed"
+def test_lifecycle_tools_with_control_token_reach_bus(tmp_path):
+    mcp = _token_bus_adapter(tmp_path, "test-mcp-control").build()
+    text = _extract_text(asyncio.run(mcp.call_tool("bus_stop_agent", {"agent_id": "installed-for-mcp"})))
+    assert text.strip() == "installed-for-mcp: stop stopped"
 
 
 def test_bus_token_sent_only_on_lifecycle_requests():

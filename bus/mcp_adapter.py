@@ -111,7 +111,7 @@ MCP_TOOL_NAME_PREFIX: str = _mcp_tool_prefix(DEFAULT_MCP_SERVER_KEY)
 # Discovery moved to the dependency-free bus.discovery (fr_khonliang-bus_70862caa
 # PR 2) so non-MCP clients (the log agent) can import it without dragging in the
 # optional ``mcp`` package. Re-exported here for existing callers.
-from bus.auth import TOKEN_FILE_ENV, is_token_file_configured, read_client_token
+from bus.auth import TOKEN_ENV, TOKEN_FILE_ENV, is_client_token_configured, read_client_token
 from bus.discovery import BUS_SOCK_PATH, _socket_live, discover_bus  # noqa: F401
 
 
@@ -2021,9 +2021,9 @@ def main():
         "--token-file",
         default=None,
         help=(
-            "Bus token file; required only for bus_start_agent / "
+            "Bus control token file; used only for bus_start_agent / "
             f"bus_stop_agent / bus_restart_agent. Default: env {TOKEN_FILE_ENV}, "
-            "then ~/.khonliang/bus.token if present and the bus is local "
+            f"then {TOKEN_ENV}, then ~/.khonliang/bus.token if present and the bus is local "
             "(unix:// or a loopback host)."
         ),
     )
@@ -2043,11 +2043,11 @@ def main():
     # The default token file belongs to the local bus; send it to a remote bus
     # only when the operator chose the file explicitly.
     bus_token = None
-    if is_token_file_configured(args.token_file) or _is_local_bus(bus_addr):
+    if is_client_token_configured(args.token_file) or _is_local_bus(bus_addr):
         try:
             bus_token = read_client_token(args.token_file)
-        except (OSError, ValueError) as exc:
-            parser.error(f"cannot use bus token file: {exc}")
+        except (OSError, RuntimeError, ValueError) as exc:
+            parser.error(f"cannot use bus control token: {exc}")
     adapter = BusMCPAdapter(
         bus_addr,
         default_timeout_s=default_timeout,

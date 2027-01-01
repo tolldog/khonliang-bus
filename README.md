@@ -122,10 +122,10 @@ namespaced by agent id, for example `developer-primary_next_work_unit`.
 ### Lifecycle route authentication
 
 `POST /v1/install`, `DELETE /v1/install/{id}` and
-`POST /v1/install/{id}/{start,stop,restart}` set and run the command the bus
-launches as its own user, so they require `Authorization: Bearer <token>` on
-every listener (TCP and UDS). Without it they return `401`. `GET /v1/install`
-and all other routes are unchanged.
+`POST /v1/install/{id}/{start,stop,restart}` require
+`Authorization: Bearer <token>` on every listener (TCP and UDS). Requests
+without an authorized credential return `401`. `GET /v1/install` stays open.
+Lifecycle credentials are separate from request-origin credentials.
 
 The token lives in a file readable only by the bus's service user:
 
@@ -141,19 +141,35 @@ or root. To rotate, replace the file (mode `0600`), update any copies, and
 restart the bus and every client that holds the token (MCP adapters read it
 once at startup).
 
-Clients that may manage agents read the same file, with the same resolution
-order, and send the header. Run them as the service user (or give them a
-`0600` copy through `KHONLIANG_BUS_TOKEN_FILE`):
+Deploy and agent installers use the full token. Clients also accept
+`KHONLIANG_BUS_TOKEN` (the value), after a configured path and before the
+default file. The default is only for a local bus (UDS or loopback).
+Prefer files over token values in the environment.
 
-- `python -m bus.mcp_adapter --token-file <path>` (or the env var). The
-  default path is used only when the bus is local (`unix://` or a loopback
-  host). The adapter sends the token on the lifecycle requests only. Without
-  a token it starts normally and `bus_start_agent` / `bus_stop_agent` /
-  `bus_restart_agent` return the bus's 401 message.
-- `khonliang-deploy` (install, start, restart) and bus-lib `BaseAgent`
-  `install` / `uninstall` get `401` until their counterpart changes send the
-  header. Upgrade order: ship those clients first (an extra header is ignored
-  by an older bus), then this bus.
+**Operator decision:** laptop MCP sessions may start, stop and restart
+installed agents, but may not install, replace or uninstall commands.
+Configure the bus with `--control-token-file <path>` or
+`KHONLIANG_BUS_CONTROL_TOKEN_FILE` to enable a distinct control token. The bus
+creates and validates that file like the full token.
+For example, with the `khonliang` service user whose home is `/opt/khonliang`:
+
+1. Keep the full token at `/opt/khonliang/.khonliang/bus.token`. In the bus
+   service's systemd drop-in set
+   `Environment=KHONLIANG_BUS_CONTROL_TOKEN_FILE=/opt/khonliang/.khonliang/bus-control.token`
+   under `[Service]`. The bus can generate both files on first start
+   (`khonliang`-owned, `0600`). Keep the parent directories writable only by
+   `khonliang` or root.
+2. Using root, copy only the control token for the SSH-launched `ttoll` MCP
+   process: `sudo install -d -o ttoll -m 0700 /home/ttoll/.khonliang` and
+   `sudo install -o ttoll -m 0400 /opt/khonliang/.khonliang/bus-control.token /home/ttoll/.khonliang/bus-control.token`.
+3. Run `python -m bus.mcp_adapter --token-file /home/ttoll/.khonliang/bus-control.token`
+   under `ttoll` on the bus host. Without a token the adapter starts normally,
+   but its lifecycle tools return `401`. Do not give the adapter the full
+   token or add `omp` to any credential access list.
+
+Ship the deploy tool first, then bus-lib to every agent venv, then this bus
+with its token files configured. Older buses ignore the extra header.
+Afterward verify deploy install/restart on a designated test agent.
 
 The token is a bearer secret sent in clear over plain HTTP. Keep remote TCP
 access on a private, encrypted network.

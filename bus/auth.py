@@ -4,9 +4,8 @@
 ``POST /v1/install/{id}/{start,stop,restart}`` set and run the command the bus
 launches as its own user, so they require ``Authorization: Bearer <token>``
 (bug_khonliang-bus_bd5d7d30). The token lives in a file readable only by the
-bus's service user; callers that may manage agents (deploy tooling, operators
-running ``python -m <agent> install``, an operator's MCP adapter) read the same
-file. Anyone who cannot read it cannot install or (re)start agents.
+bus's service user. Agents' installers and deploy tooling read that file.
+A distinct optional token gives MCP adapters only start/stop/restart access.
 
 Path resolution, shared by the bus and its clients:
 
@@ -34,6 +33,7 @@ import tempfile
 from pathlib import Path
 
 TOKEN_FILE_ENV = "KHONLIANG_BUS_TOKEN_FILE"
+TOKEN_ENV = "KHONLIANG_BUS_TOKEN"
 
 # Visible ASCII, no whitespace: always a valid HTTP header value, so a bad
 # token file can never surface in a header-validation error message.
@@ -116,12 +116,17 @@ def read_client_token(explicit: str | None = None) -> str | None:
     that is a misconfiguration, not an unprivileged client. A token that is
     not one printable-ASCII word raises ``ValueError`` (without echoing it).
     """
-    configured = is_token_file_configured(explicit)
+    configured = bool(explicit or os.environ.get(TOKEN_FILE_ENV, "").strip())
+    if not configured and TOKEN_ENV in os.environ:
+        token = os.environ[TOKEN_ENV].strip()
+        if not _TOKEN_RE.fullmatch(token):
+            raise ValueError(f"{TOKEN_ENV} must hold one printable-ASCII token")
+        return token
     path = resolve_token_path(explicit)
     if path is None:
         return None
     try:
-        token = path.read_text().strip()
+        token = path.read_text(errors="replace").strip()
     except OSError:
         if configured:
             raise
@@ -135,9 +140,9 @@ def read_client_token(explicit: str | None = None) -> str | None:
     return token
 
 
-def is_token_file_configured(explicit: str | None = None) -> bool:
-    """Whether a token file was chosen explicitly (argument or env)."""
-    return bool(explicit or os.environ.get(TOKEN_FILE_ENV, "").strip())
+def is_client_token_configured(explicit: str | None = None) -> bool:
+    """Whether credentials were chosen explicitly (argument or env)."""
+    return bool(explicit or os.environ.get(TOKEN_FILE_ENV, "").strip() or TOKEN_ENV in os.environ)
 
 
 def bearer_matches(authorization: str | None, token: str | None) -> bool:
