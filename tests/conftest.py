@@ -18,7 +18,7 @@ BUS_AUTH = {"Authorization": f"Bearer {TEST_BUS_TOKEN}"}
 @pytest.fixture(autouse=True)
 def _isolated_origin_directory(tmp_path, monkeypatch):
     monkeypatch.setattr("bus.server.DEFAULT_ORIGIN_TOKEN_DIR", tmp_path / "origin-tokens")
-    monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN_FILE", str(tmp_path / "origin-tokens" / "mcp.token"))
+    monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN_FILE", str(tmp_path / "origin-tokens" / "clients" / "mcp.token"))
 
 
 @pytest.fixture

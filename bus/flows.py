@@ -121,10 +121,9 @@ class FlowEngine:
             )
             t0 = time.monotonic()
             try:
-                with self.db.dispatching_trace_step(trace_id, i):
-                    result = await self._call_agent(
-                        agent, operation, resolved_args, trace_id=trace_id, timeout=step_timeout,
-                    )
+                result = await self._call_agent(
+                    agent, operation, resolved_args, trace_id=trace_id, timeout=step_timeout,
+                )
                 duration_ms = int((time.monotonic() - t0) * 1000)
 
                 if "error" in result:

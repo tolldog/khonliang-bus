@@ -322,6 +322,7 @@ class BusServer:
         self.db = db
         self.config = config or {}
         self.origin_tokens = OriginTokens(self.config.get("origin_token_dir", DEFAULT_ORIGIN_TOKEN_DIR))
+        self._install_lock = threading.Lock()
         self._processes: dict[str, subprocess.Popen] = {}  # agent_id → process
         # FastAPI runs sync ``def`` lifecycle handlers (install/start/stop/
         # restart) in a thread pool while the supervisor loop runs on the
@@ -1223,14 +1224,25 @@ class BusServer:
     def install_agent(self, req: InstallRequest) -> dict:
         if req.id in RESERVED_AGENT_IDS:
             return {"id": req.id, "error": f"'{req.id}' is a reserved agent id"}
-        self.db.install_agent(
-            agent_id=req.id,
-            agent_type=req.agent_type,
-            command=req.command,
-            args=req.args,
-            cwd=req.cwd or ".",
-            config=req.config,
-        )
+        cwd = req.cwd or "."
+        with self._install_lock:
+            installed = self.db.get_installed_agent(req.id)
+            if installed is not None and (
+                installed["command"], installed["args"], installed["cwd"], installed["config"]
+            ) != (req.command, req.args, cwd, req.config):
+                try:
+                    self.origin_tokens.rotate_agent(req.id)
+                except OSError:
+                    logger.error("Cannot rotate origin credential for %s", req.id)
+                    return {"id": req.id, "error": "could not rotate agent origin credential"}
+            self.db.install_agent(
+                agent_id=req.id,
+                agent_type=req.agent_type,
+                command=req.command,
+                args=req.args,
+                cwd=cwd,
+                config=req.config,
+            )
         logger.info("Installed agent %s (type=%s)", req.id, req.agent_type)
         return {"id": req.id, "status": "installed"}
 
@@ -1244,11 +1256,12 @@ class BusServer:
         # so a stop→uninstall→install of the same id must not leave the fresh
         # install cold-start-disabled (fr_khonliang-bus_c81f7ab5).
         self._lazy_suppressed.discard(agent_id)
-        if self.db.uninstall_agent(agent_id):
-            self.origin_tokens.remove_agent(agent_id)
-            self.db.deregister_agent(agent_id)
-            logger.info("Uninstalled agent %s", agent_id)
-            return {"id": agent_id, "status": "uninstalled"}
+        with self._install_lock:
+            if self.db.uninstall_agent(agent_id):
+                self.origin_tokens.remove_agent(agent_id)
+                self.db.deregister_agent(agent_id)
+                logger.info("Uninstalled agent %s", agent_id)
+                return {"id": agent_id, "status": "uninstalled"}
         return {"id": agent_id, "status": "not_found"}
 
     def start_agent(self, agent_id: str) -> dict:
@@ -1551,10 +1564,11 @@ class BusServer:
         child_env["PYTHONUNBUFFERED"] = "1"
         # Only the canonical install may use an agent's credential. A launch
         # that happens to supply an installed ID is not enough.
-        if self.db.get_installed_agent(agent_id) == installed:
-            token = self.origin_tokens.agent_token(agent_id)
-            if token is not None:
-                child_env["KHONLIANG_BUS_ORIGIN_TOKEN"] = token
+        with self._install_lock:
+            if self.db.get_installed_agent(agent_id) == installed:
+                token = self.origin_tokens.agent_token(agent_id)
+                if token is not None:
+                    child_env["KHONLIANG_BUS_ORIGIN_TOKEN"] = token
         child_env["KHONLIANG_BUS_LOG_DIR"] = (
             str(self._agent_log_dir) if self._agent_log_dir is not None else ""
         )
@@ -1815,16 +1829,15 @@ class BusServer:
                 "message": "request accepted; result artifact will be created when complete",
             }
 
-        with self.db.dispatching_trace_step(trace_id, 1):
-            return await self._dispatch_resolved_request(
-                req=req,
-                reg=reg,
-                agent_id=agent_id,
-                trace_id=trace_id,
-                correlation_id=correlation_id,
-                identity=identity,
-                t0=t0,
-            )
+        return await self._dispatch_resolved_request(
+            req=req,
+            reg=reg,
+            agent_id=agent_id,
+            trace_id=trace_id,
+            correlation_id=correlation_id,
+            identity=identity,
+            t0=t0,
+        )
 
     async def _run_async_request_task(
         self,
@@ -1861,16 +1874,15 @@ class BusServer:
     ) -> None:
         t0 = time.monotonic()
         try:
-            with self.db.dispatching_trace_step(trace_id, 1):
-                response = await self._dispatch_resolved_request(
-                    req=req,
-                    reg=reg,
-                    agent_id=agent_id,
-                    trace_id=trace_id,
-                    correlation_id=correlation_id,
-                    identity=identity,
-                    t0=t0,
-                )
+            response = await self._dispatch_resolved_request(
+                req=req,
+                reg=reg,
+                agent_id=agent_id,
+                trace_id=trace_id,
+                correlation_id=correlation_id,
+                identity=identity,
+                t0=t0,
+            )
         except Exception as e:
             duration_ms = int((time.monotonic() - t0) * 1000)
             self.db.finish_trace_step(
@@ -1934,6 +1946,11 @@ class BusServer:
             error = f"agent {agent_id} is not connected"
             self.db.finish_trace_step(trace_id, step=1, status="failed", duration_ms=duration_ms, error=error)
             return {"error": error, "trace_id": trace_id}
+        # An HTTP callback is not an authenticated bus delivery. Its handler
+        # cannot consume a trusted origin, and neither can its traced children.
+        if origin in TRUSTED_ORIGINS:
+            origin = "unknown"
+            self.db.set_trace_step_origin(trace_id, 1, origin)
         payload = {
             "operation": req.operation,
             "args": req.args,

@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from bus.db import BusDB
 from bus.mcp_adapter import BusMCPAdapter
-from bus.origin_tokens import RESTRICTED_FILE
+from bus.origin_tokens import CLIENT_ORIGINS, CLIENT_VERIFIERS, OriginTokens, _provision
 from bus.server import BusServer, _pid_argv, create_app
 from tests.conftest import register_test_agent
 
@@ -36,6 +36,14 @@ def origin_bus(tmp_path, monkeypatch):
         db.install_agent(agent_id, "test", "unused", [], str(tmp_path), "")
     monkeypatch.setattr(BusServer, "autostart_installed_agents", lambda self: None)
     directory = tmp_path / "request-origin"
+    clients = directory / "clients"
+    clients.mkdir(parents=True)
+    digests = {}
+    for origin in CLIENT_ORIGINS:
+        token = f"test-{origin}-credential"
+        (clients / f"{origin}.token").write_text(token + "\n")
+        digests[origin] = hashlib.sha256(token.encode()).hexdigest()
+    (clients / CLIENT_VERIFIERS).write_text(json.dumps(digests))
     app = create_app(db.db_path, config={"origin_token_dir": directory})
     original_post = httpx.AsyncClient.post
 
@@ -44,7 +52,13 @@ def origin_bus(tmp_path, monkeypatch):
             return httpx.Response(200, json={"result": kwargs["json"]})
         return await original_post(self, url, **kwargs)
 
+    async def ws_request(self, *, agent_id, timeout, **payload):
+        reply = await self._http.post("http://agent.test/ws-test", json=payload, timeout=timeout)
+        return reply.json()
+
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(BusServer, "is_agent_ws_connected", lambda self, agent_id: True)
+    monkeypatch.setattr(BusServer, "send_request_to_agent_ws", ws_request)
     with TestClient(app) as client:
         for agent_id in ("worker", "other", "sink"):
             register_test_agent(client, agent_id=agent_id, callback="http://agent.test")
@@ -53,20 +67,20 @@ def origin_bus(tmp_path, monkeypatch):
 
 def test_startup_creates_and_reloads_principal_tokens(origin_bus):
     client, db, directory = origin_bus
-    files = list(directory.glob("*.token"))
-    assert {path.name for path in files} == {
-        "agent-worker.token", "agent-other.token", "gateway.token", "mcp.token", "operator.token",
-    }
+    agents = directory / "agents"
+    agent_files = list(agents.glob("*.token"))
+    assert {path.name for path in agent_files} == {"agent-worker.token", "agent-other.token"}
+    assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in agent_files)
+    assert stat.S_IMODE(agents.stat().st_mode) == 0o700
+    files = agent_files + list((directory / "clients").glob("*.token"))
     snapshot = {path: path.read_text().strip() for path in files}
     assert len(set(snapshot.values())) == len(files)
-    assert all(stat.S_IMODE(path.stat().st_mode) == 0o640 for path in files)
-    assert stat.S_IMODE(directory.stat().st_mode) == 0o750
 
     for filename, identity in (
-        ("agent-worker.token", ("agent", "worker")),
-        ("mcp.token", ("mcp", "mcp")),
-        ("gateway.token", ("gateway", "gateway")),
-        ("operator.token", ("operator", "operator")),
+        ("agents/agent-worker.token", ("agent", "worker")),
+        ("clients/mcp.token", ("mcp", "mcp")),
+        ("clients/gateway.token", ("gateway", "gateway")),
+        ("clients/operator.token", ("operator", "operator")),
     ):
         reply = _request(client, headers=_bearer(snapshot[directory / filename]), session_id="session-1")
         result = reply["result"]
@@ -78,7 +92,7 @@ def test_startup_creates_and_reloads_principal_tokens(origin_bus):
     reloaded = create_app(db.db_path, config={"origin_token_dir": directory})
     with TestClient(reloaded) as second:
         register_test_agent(second, agent_id="sink", callback="http://agent.test")
-        reply = _request(second, headers=_bearer(snapshot[directory / "agent-worker.token"]))
+        reply = _request(second, headers=_bearer(snapshot[agents / "agent-worker.token"]))
         assert reply["result"]["origin"] == "agent"
     assert {path: path.read_text().strip() for path in files} == snapshot
 
@@ -95,9 +109,9 @@ def test_missing_invalid_and_body_credentials_are_untrusted(origin_bus, authoriz
 
 def test_completed_parent_requires_its_handling_agent_and_cannot_upgrade(origin_bus):
     client, db, directory = origin_bus
-    agent = _bearer((directory / "agent-worker.token").read_text().strip())
-    other = _bearer((directory / "agent-other.token").read_text().strip())
-    gateway = _bearer((directory / "gateway.token").read_text().strip())
+    agent = _bearer((directory / "agents" / "agent-worker.token").read_text().strip())
+    other = _bearer((directory / "agents" / "agent-other.token").read_text().strip())
+    gateway = _bearer((directory / "clients" / "gateway.token").read_text().strip())
     parent = _request(client, headers=gateway, agent_id="worker")["trace_id"]
 
     inherited = _request(client, headers=agent, parent_trace_id=parent)["result"]
@@ -112,13 +126,13 @@ def test_completed_parent_requires_its_handling_agent_and_cannot_upgrade(origin_
 
     with db.conn() as conn:
         conn.execute("UPDATE trace_steps SET finished_at = datetime('now', '-11 minutes') WHERE trace_id = ?", (parent,))
-    assert _request(client, headers=agent, parent_trace_id=parent)["result"]["origin"] == "agent"
+    assert _request(client, headers=agent, parent_trace_id=parent)["result"]["origin"] == "gateway"
 
 
 def test_last_parent_hop_is_the_only_eligible_hop(origin_bus):
     client, db, directory = origin_bus
-    worker = _bearer((directory / "agent-worker.token").read_text().strip())
-    other = _bearer((directory / "agent-other.token").read_text().strip())
+    worker = _bearer((directory / "agents" / "agent-worker.token").read_text().strip())
+    other = _bearer((directory / "agents" / "agent-other.token").read_text().strip())
     db.record_trace_step("chain", 1, agent_id="worker", origin="unknown")
     db.finish_trace_step("chain", 1, "ok", 1)
     db.record_trace_step("chain", 2, agent_id="other", origin="mcp")
@@ -129,8 +143,8 @@ def test_last_parent_hop_is_the_only_eligible_hop(origin_bus):
 
 def test_in_flight_mcp_origin_survives_nested_agent_request_and_id_collision(origin_bus, monkeypatch):
     client, _, directory = origin_bus
-    mcp = _bearer((directory / "mcp.token").read_text().strip())
-    worker = _bearer((directory / "agent-worker.token").read_text().strip())
+    mcp = _bearer((directory / "clients" / "mcp.token").read_text().strip())
+    worker = _bearer((directory / "agents" / "agent-worker.token").read_text().strip())
     fallback_post = httpx.AsyncClient.post
 
     async def post(self, url, **kwargs):
@@ -159,14 +173,43 @@ def test_in_flight_mcp_origin_survives_nested_agent_request_and_id_collision(ori
     assert (child["result"]["origin"], child["result"]["principal"]) == ("mcp", "worker")
 
 
-def test_stale_unfinished_parent_is_not_in_flight(origin_bus):
+def test_unfinished_and_legacy_parent_can_lower_trust(origin_bus):
     client, db, directory = origin_bus
-    worker = _bearer((directory / "agent-worker.token").read_text().strip())
+    worker = _bearer((directory / "agents" / "agent-worker.token").read_text().strip())
     db.record_trace_step("abandoned", 1, agent_id="worker", origin="mcp")
-    db.record_trace_step("enqueued", 1, agent_id="worker", origin="mcp")
-    db.finish_trace_step("enqueued", 1, "accepted", 0)
-    for parent in ("abandoned", "enqueued"):
-        assert _request(client, headers=worker, parent_trace_id=parent)["result"]["origin"] == "agent"
+    db.record_trace_step("legacy", 1, agent_id="worker")
+    assert _request(client, headers=worker, parent_trace_id="abandoned")["result"]["origin"] == "mcp"
+    assert _request(client, headers=worker, parent_trace_id="legacy")["result"]["origin"] == "unknown"
+
+
+def test_http_callback_trace_cannot_parent_a_trusted_request(origin_bus, monkeypatch):
+    client, db, directory = origin_bus
+    monkeypatch.setattr(BusServer, "is_agent_ws_connected", lambda self, agent_id: agent_id != "worker")
+    operator = _bearer((directory / "clients" / "operator.token").read_text().strip())
+    worker = _bearer((directory / "agents" / "agent-worker.token").read_text().strip())
+    parent = _request(client, agent_id="worker", headers=operator, session_id="http-session")
+    assert (parent["result"]["origin"], parent["result"]["session_id"]) == ("unknown", "http-session")
+    row, = db.get_trace(parent["trace_id"])
+    assert row["origin"] == "unknown"
+    child = _request(client, headers=worker, parent_trace_id=parent["trace_id"])
+    assert (child["result"]["origin"], child["result"]["principal"]) == ("unknown", "worker")
+
+
+def test_replacing_install_rotates_and_revokes_token(origin_bus):
+    client, _, directory = origin_bus
+    token_file = directory / "agents" / "agent-worker.token"
+    original = token_file.read_text().strip()
+    install = {"agent_type": "test", "id": "worker", "command": "replacement"}
+    assert client.post("/v1/install", json=install).json()["status"] == "installed"
+    replacement = token_file.read_text().strip()
+    assert replacement != original
+    assert _request(client, headers=_bearer(original))["result"]["origin"] == "unknown"
+    assert _request(client, headers=_bearer(replacement))["result"]["origin"] == "agent"
+    assert client.post("/v1/install", json=install).json()["status"] == "installed"
+    assert token_file.read_text().strip() == replacement
+    install["args"] = ["different-entrypoint"]
+    assert client.post("/v1/install", json=install).json()["status"] == "installed"
+    assert _request(client, headers=_bearer(replacement))["result"]["origin"] == "unknown"
 
 
 @pytest.mark.parametrize("source", ["override", "default", "missing"])
@@ -178,7 +221,7 @@ async def test_mcp_adapter_sends_only_bearer_and_existing_request_fields(origin_
     else:
         path = directory / "mcp-copy"
         if source == "override":
-            path.write_bytes((directory / "mcp.token").read_bytes())
+            path.write_bytes((directory / "clients" / "mcp.token").read_bytes())
         monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN_FILE", str(path))
 
     class CheckedTransport(httpx.ASGITransport):
@@ -215,7 +258,7 @@ def test_spawn_loads_new_install_token_and_strips_inherited_credentials(tmp_path
     monkeypatch.setattr("bus.server.subprocess.Popen", start)
     assert bus.start_agent("new/worker")["status"] == "started"
     token = children[0]["KHONLIANG_BUS_ORIGIN_TOKEN"]
-    assert token == (directory / "agent-new%2Fworker.token").read_text().strip()
+    assert token == (directory / "agents" / "agent-new%2Fworker.token").read_text().strip()
     assert "KHONLIANG_BUS_ORIGIN_TOKEN_FILE" not in children[0]
     assert bus.origin_tokens.identify(f"Bearer {token}") == ("agent", "new/worker")
 
@@ -227,9 +270,9 @@ def test_spawn_loads_new_install_token_and_strips_inherited_credentials(tmp_path
         assert bus._start_process(adhoc)["status"] == "started"
         assert "KHONLIANG_BUS_ORIGIN_TOKEN" not in children[-1]
         assert "KHONLIANG_BUS_ORIGIN_TOKEN_FILE" not in children[-1]
-    assert not (directory / "agent-not-installed.token").exists()
+    assert not (directory / "agents" / "agent-not-installed.token").exists()
 
-    (directory / "agent-new%2Fworker.token").write_text("replacement-credential\n")
+    (directory / "agents" / "agent-new%2Fworker.token").write_text("replacement-credential\n")
     assert bus.restart_agent("new/worker")["status"] == "started"
     assert children[-1]["KHONLIANG_BUS_ORIGIN_TOKEN"] == "replacement-credential"
     assert bus.origin_tokens.identify(f"Bearer {token}") == ("unknown", None)
@@ -254,29 +297,80 @@ def test_non_agent_subprocess_omits_origin_credentials(monkeypatch):
     assert _pid_argv(123) == ["process", "--id", "worker"]
 
 
-def test_restricted_bearer_can_be_verified_without_reading_token(tmp_path):
+def test_client_bearers_use_only_provisioned_verifiers(tmp_path):
     directory = tmp_path / "tokens"
-    directory.mkdir()
-    token = "restricted-test-credential"
+    clients = directory / "clients"
+    clients.mkdir(parents=True)
+    (clients / "mcp.token").write_text("plaintext-only-credential\n")
+    token = "verified-client-credential"
     digest = hashlib.sha256(token.encode()).hexdigest()
-    (directory / RESTRICTED_FILE).write_text(json.dumps({"operator": digest}))
+    (clients / CLIENT_VERIFIERS).write_text(json.dumps({"operator": digest}))
     bus = BusServer(BusDB(str(tmp_path / "bus.db")), {"origin_token_dir": directory})
     bus.origin_tokens.load([])
-    assert not (directory / "operator.token").exists()
+    assert not (clients / "operator.token").exists()
     assert bus.origin_tokens.identify(f"bEaReR {token}") == ("operator", "operator")
-    assert bus.origin_tokens.identify("Bearer wrong-credential") == ("unknown", None)
+    assert bus.origin_tokens.identify("Bearer plaintext-only-credential") == ("unknown", None)
+
+
+def test_provisioning_creates_isolated_directories_and_private_client_files(tmp_path, monkeypatch):
+    # Keep real mode changes while allowing the test to run without root or
+    # production system accounts.
+    monkeypatch.setattr("bus.origin_tokens.pwd.getpwnam", lambda name: SimpleNamespace(pw_uid=1, pw_gid=1))
+    monkeypatch.setattr("bus.origin_tokens.grp.getgrnam", lambda name: SimpleNamespace(gr_gid=1))
+    monkeypatch.setattr("bus.origin_tokens.os.fchown", lambda *args: None)
+    directory = tmp_path / "tokens"
+    _provision(directory, "mcp-user")
+    agents, clients = directory / "agents", directory / "clients"
+    assert stat.S_IMODE(agents.stat().st_mode) == 0o700
+    assert stat.S_IMODE(clients.stat().st_mode) == 0o755
+    modes = {"mcp": 0o400, "gateway": 0o640, "operator": 0o600}
+    credentials = {}
+    for client, mode in modes.items():
+        path = clients / f"{client}.token"
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+        credentials[client] = path.read_text().strip()
+
+    _provision(directory, "mcp-user")
+    registry = OriginTokens(directory)
+    registry.load(["worker"])
+    for client, token in credentials.items():
+        assert registry.identify(f"Bearer {token}") == (client, client)
+    assert stat.S_IMODE((agents / "agent-worker.token").stat().st_mode) == 0o600
+
+
+_LEGACY_TRACES = (
+    "CREATE TABLE traces (trace_id TEXT, step INTEGER, agent_id TEXT, operation TEXT,"
+    "args TEXT, started_at TEXT, finished_at TEXT, status TEXT, duration_ms INTEGER, error TEXT,"
+    "PRIMARY KEY(trace_id, step))"
+)
 
 
 def test_legacy_trace_table_migrates_without_losing_steps(tmp_path):
     path = tmp_path / "old.db"
     with sqlite3.connect(path) as old:
-        old.executescript(
-            "CREATE TABLE traces (trace_id TEXT, step INTEGER, agent_id TEXT, operation TEXT,"
-            "args TEXT, started_at TEXT, finished_at TEXT, status TEXT, duration_ms INTEGER, error TEXT,"
-            "PRIMARY KEY(trace_id, step));"
-            "INSERT INTO traces (trace_id, step, agent_id, args) VALUES ('legacy', 1, 'worker', '{\"a\":1}');"
+        old.execute(_LEGACY_TRACES)
+        old.execute(
+            "INSERT INTO traces (trace_id, step, agent_id, args) VALUES ('legacy', 1, 'worker', '{\"a\":1}')",
         )
     for _ in range(2):
         db = BusDB(str(path))
         row, = db.get_trace("legacy")
         assert (row["agent_id"], row["args"], row["origin"], row["principal"]) == ("worker", {"a": 1}, None, None)
+
+
+def test_trace_migration_after_rollback_merges_without_overwriting(tmp_path):
+    path = tmp_path / "rollback.db"
+    db = BusDB(str(path))
+    db.record_trace_step("collision", 1, agent_id="worker", origin="mcp", principal="mcp")
+    with sqlite3.connect(path) as old:
+        old.execute(_LEGACY_TRACES)
+        old.executemany(
+            "INSERT INTO traces (trace_id, step, agent_id, started_at) VALUES (?, 1, ?, datetime('now'))",
+            [("collision", "other"), ("during-rollback", "worker")],
+        )
+    db = BusDB(str(path))
+    assert db.get_trace("collision")[0]["agent_id"] == "worker"
+    assert db.parent_trace_origin("collision", "worker") == "mcp"
+    assert db.parent_trace_origin("during-rollback", "worker") == "unknown"
+    with db.conn() as conn:
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'traces'").fetchone() is None

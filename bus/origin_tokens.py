@@ -17,9 +17,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 DEFAULT_ORIGIN_TOKEN_DIR = Path("/opt/khonliang/etc/bus/origin-tokens")
-SERVICE_ORIGINS = ("mcp", "gateway", "operator")
-RESTRICTED_FILE = ".restricted-digests.json"
-RESTRICTED_ORIGINS = ("gateway", "operator")
+CLIENT_ORIGINS = ("mcp", "gateway", "operator")
+CLIENT_VERIFIERS = ".client-digests.json"
 UNKNOWN_ORIGIN = ("unknown", None)
 TRUSTED_ORIGINS = frozenset({"agent", "operator"})
 _BEARER = re.compile(r"Bearer +([A-Za-z0-9._~+/-]+=*)", re.IGNORECASE | re.ASCII)
@@ -43,94 +42,111 @@ def read_token(path: Path) -> str:
     return token
 
 
-def _load_or_create(path: Path) -> str:
+def _publish_file(path: Path, data: bytes, *, mode: int, owner: tuple[int, int] | None = None,
+                  replace: bool = False) -> None:
+    fd, pending = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            if owner is not None:
+                os.fchown(f.fileno(), *owner)
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+        if replace:
+            os.replace(pending, path)
+        else:
+            os.link(pending, path)
+    finally:
+        Path(pending).unlink(missing_ok=True)
+
+
+def _load_or_create(path: Path, *, mode: int = 0o600, owner: tuple[int, int] | None = None) -> str:
     try:
         return read_token(path)
     except FileNotFoundError:
         pass
     token = secrets.token_urlsafe(32)
-    # Publish a complete, mode-0640 file without ever replacing another
-    # process's credential (the bus and the provisioning CLI can overlap).
-    with tempfile.NamedTemporaryFile(dir=path.parent) as pending:
-        os.fchmod(pending.fileno(), 0o640)
-        pending.write(f"{token}\n".encode("ascii"))
-        pending.flush()
-        try:
-            os.link(pending.name, path)
-        except FileExistsError:
-            return read_token(path)
+    try:
+        _publish_file(path, token.encode("ascii") + b"\n", mode=mode, owner=owner)
+    except FileExistsError:
+        return read_token(path)
     return token
 
 
 class OriginTokens:
     def __init__(self, directory: str | Path):
-        self.directory = Path(directory)
+        directory = Path(directory)
+        self.agent_directory = directory / "agents"
+        self._client_verifiers = directory / "clients" / CLIENT_VERIFIERS
         self._lock = threading.Lock()
         self._agent_digests: dict[str, bytes] = {}
-        self._credentials: dict[bytes, tuple[str, str]] = {}
-        self._restricted: dict[str, bytes] = {}
+        self._agents_by_digest: dict[bytes, str] = {}
+        self._clients: dict[str, bytes] = {}
 
     def load(self, agent_ids: list[str]) -> None:
         with self._lock:
             try:
-                self.directory.mkdir(mode=0o750, parents=True, exist_ok=True)
+                self.agent_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             except OSError:
-                logger.warning("Cannot create bus origin token directory %s", self.directory)
-            self._credentials.clear()
+                logger.warning("Cannot create bus agent origin token directory %s", self.agent_directory)
             self._agent_digests.clear()
-            self._restricted.clear()
+            self._agents_by_digest.clear()
+            self._clients.clear()
             try:
-                data = json.loads((self.directory / RESTRICTED_FILE).read_text(encoding="ascii"))
-                for origin in RESTRICTED_ORIGINS:
+                data = json.loads(self._client_verifiers.read_text(encoding="ascii"))
+                for origin in CLIENT_ORIGINS:
                     value = data.get(origin)
                     if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value):
-                        self._restricted[origin] = bytes.fromhex(value)
+                        self._clients[origin] = bytes.fromhex(value)
             except FileNotFoundError:
                 pass
             except (OSError, ValueError, AttributeError):
-                logger.warning("Cannot load restricted bus origin verifiers")
-            for origin in SERVICE_ORIGINS:
-                if origin in self._restricted:
-                    continue
-                token = self._load_token(f"{origin}.token")
-                if token is not None:
-                    if origin in RESTRICTED_ORIGINS:
-                        self._restricted[origin] = _digest(token)
-                    else:
-                        self._credentials[_digest(token)] = (origin, origin)
+                logger.warning("Cannot load bus client origin verifiers")
             for agent_id in agent_ids:
                 self._load_agent(agent_id)
 
-    def _load_token(self, filename: str) -> str | None:
-        try:
-            return _load_or_create(self.directory / filename)
-        except (OSError, ValueError):
-            logger.warning("Cannot load bus origin credential %s", filename)
-            return None
-
     def _load_agent(self, agent_id: str) -> str | None:
         self._forget_agent(agent_id)
-        token = self._load_token(_agent_file(agent_id))
-        if token is not None:
-            digest = _digest(token)
-            self._agent_digests[agent_id] = digest
-            self._credentials[digest] = ("agent", agent_id)
+        try:
+            token = _load_or_create(self.agent_directory / _agent_file(agent_id))
+        except (OSError, ValueError):
+            logger.warning("Cannot load bus agent origin credential %s", _agent_file(agent_id))
+            return None
+        digest = _digest(token)
+        self._agent_digests[agent_id] = digest
+        self._agents_by_digest[digest] = agent_id
         return token
 
     def agent_token(self, agent_id: str) -> str | None:
         with self._lock:
-            # Retry unavailable files and pick up replacements at spawn,
-            # including after privileged provisioning in a root-owned directory.
             return self._load_agent(agent_id)
+
+    def rotate_agent(self, agent_id: str) -> None:
+        # Keep the old mapping if the disk update fails; the caller must not
+        # replace the install in that case.
+        with self._lock:
+            self.agent_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            token = secrets.token_urlsafe(32)
+            _publish_file(
+                self.agent_directory / _agent_file(agent_id), token.encode("ascii") + b"\n",
+                mode=0o600, replace=True,
+            )
+            self._forget_agent(agent_id)
+            digest = _digest(token)
+            self._agent_digests[agent_id] = digest
+            self._agents_by_digest[digest] = agent_id
 
     def _forget_agent(self, agent_id: str) -> None:
         digest = self._agent_digests.pop(agent_id, None)
         if digest is not None:
-            self._credentials.pop(digest, None)
+            self._agents_by_digest.pop(digest, None)
 
     def remove_agent(self, agent_id: str) -> None:
         with self._lock:
             self._forget_agent(agent_id)
+            try:
+                (self.agent_directory / _agent_file(agent_id)).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Cannot remove bus agent origin credential %s", _agent_file(agent_id))
 
     def identify(self, authorization: str | None) -> tuple[str, str | None]:
         match = _BEARER.fullmatch(authorization) if authorization else None
@@ -138,11 +154,11 @@ class OriginTokens:
             return UNKNOWN_ORIGIN
         digest = _digest(match[1])
         with self._lock:
-            identity = self._credentials.get(digest)
-            for origin, expected in self._restricted.items():
+            agent = self._agents_by_digest.get(digest)
+            for origin, expected in self._clients.items():
                 if hmac.compare_digest(digest, expected):
                     return origin, origin
-            return identity or UNKNOWN_ORIGIN
+            return ("agent", agent) if agent is not None else UNKNOWN_ORIGIN
 
 
 def _set_access(path: Path, uid: int, gid: int, mode: int) -> None:
@@ -154,48 +170,44 @@ def _set_access(path: Path, uid: int, gid: int, mode: int) -> None:
         os.close(fd)
 
 
-def _provision(directory: Path, mcp_owner: str, agent_ids: list[str]) -> None:
+def _provision(directory: Path, mcp_owner: str) -> None:
+    bus_uid = pwd.getpwnam("khonliang").pw_uid
     bus_gid = grp.getgrnam("khonliang").gr_gid
     gateway_gid = grp.getgrnam("khonliang-gw").gr_gid
-    mcp_uid = pwd.getpwnam(mcp_owner).pw_uid
-    directory.mkdir(mode=0o750, parents=True, exist_ok=True)
-    _set_access(directory, 0, bus_gid, 0o750)
-    restricted = {}
-    for origin, uid, gid, mode in (
-        ("mcp", mcp_uid, bus_gid, 0o440),
-        ("gateway", 0, gateway_gid, 0o640),
-        ("operator", 0, 0, 0o600),
+    mcp = pwd.getpwnam(mcp_owner)
+    directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+    _set_access(directory, 0, 0, 0o755)
+    agents = directory / "agents"
+    agents.mkdir(mode=0o700, exist_ok=True)
+    _set_access(agents, bus_uid, bus_gid, 0o700)
+    clients = directory / "clients"
+    clients.mkdir(mode=0o755, exist_ok=True)
+    _set_access(clients, 0, 0, 0o755)
+    verifiers = {}
+    for origin, owner, mode in (
+        ("mcp", (mcp.pw_uid, mcp.pw_gid), 0o400),
+        ("gateway", (0, gateway_gid), 0o640),
+        ("operator", (0, 0), 0o600),
     ):
-        path = directory / f"{origin}.token"
-        token = _load_or_create(path)
-        _set_access(path, uid, gid, mode)
-        if origin in RESTRICTED_ORIGINS:
-            restricted[origin] = _digest(token).hex()
-    for agent_id in agent_ids:
-        path = directory / _agent_file(agent_id)
-        _load_or_create(path)
-        _set_access(path, 0, bus_gid, 0o640)
-    fd, pending = tempfile.mkstemp(dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="ascii") as f:
-            os.fchown(f.fileno(), 0, bus_gid)
-            os.fchmod(f.fileno(), 0o640)
-            json.dump(restricted, f)
-        os.replace(pending, directory / RESTRICTED_FILE)
-    finally:
-        Path(pending).unlink(missing_ok=True)
+        path = clients / f"{origin}.token"
+        token = _load_or_create(path, mode=mode, owner=owner)
+        _set_access(path, *owner, mode)
+        verifiers[origin] = _digest(token).hex()
+    _publish_file(
+        clients / CLIENT_VERIFIERS, json.dumps(verifiers).encode("ascii"),
+        mode=0o640, owner=(0, bus_gid), replace=True,
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Provision bus origin credentials without displaying them")
     parser.add_argument("--directory", type=Path, default=DEFAULT_ORIGIN_TOKEN_DIR)
     parser.add_argument("--mcp-owner", required=True)
-    parser.add_argument("agent_ids", nargs="*")
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error("production provisioning must run as root")
     try:
-        _provision(args.directory, args.mcp_owner, args.agent_ids)
+        _provision(args.directory, args.mcp_owner)
     except (OSError, ValueError, KeyError):
         parser.exit(1, "Cannot provision bus origin credentials; check the directory, users and groups.\n")
 

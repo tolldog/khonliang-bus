@@ -269,21 +269,37 @@ class BusDB:
 
     def __init__(self, db_path: str = "data/bus.db"):
         self.db_path = db_path
-        self._active_trace_steps: set[tuple[str, int]] = set()
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
     def _init_schema(self) -> None:
         with self.conn() as c:
-            if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'traces'").fetchone():
+            c.execute("BEGIN IMMEDIATE")
+            tables = {row[0] for row in c.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('traces', 'trace_steps')"
+            )}
+            if tables == {"traces"}:
                 c.execute("ALTER TABLE traces RENAME TO trace_steps")
             c.executescript(SCHEMA)
+            c.execute("BEGIN IMMEDIATE")
             self._migrate_registrations_launch_columns(c)
             columns = {row[1] for row in c.execute("PRAGMA table_info(trace_steps)")}
             if "origin" not in columns:
                 c.execute("ALTER TABLE trace_steps ADD COLUMN origin TEXT")
             if "principal" not in columns:
                 c.execute("ALTER TABLE trace_steps ADD COLUMN principal TEXT")
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'traces'").fetchone():
+                # A rollback can recreate the legacy table while leaving
+                # migrated traces intact. The forward table wins collisions.
+                fields = (
+                    "trace_id, step, agent_id, operation, args, started_at, finished_at, status, duration_ms, error"
+                )
+                legacy = {row[1] for row in c.execute("PRAGMA table_info(traces)")}
+                for name in ("origin", "principal"):
+                    if name in legacy:
+                        fields += f", {name}"
+                c.execute(f"INSERT OR IGNORE INTO trace_steps ({fields}) SELECT {fields} FROM traces")
+                c.execute("DROP TABLE traces")
 
     @staticmethod
     def _migrate_registrations_launch_columns(c: sqlite3.Connection) -> None:
@@ -909,28 +925,21 @@ class BusDB:
                 )
         return trace_id
 
-    @contextmanager
-    def dispatching_trace_step(self, trace_id: str, step: int):
-        hop = (trace_id, step)
-        self._active_trace_steps.add(hop)
-        try:
-            yield
-        finally:
-            self._active_trace_steps.discard(hop)
-
     def parent_trace_origin(self, trace_id: str, agent_id: str) -> str | None:
         with self.conn() as c:
             row = c.execute(
-                "SELECT step, agent_id, origin, "
-                "status != 'accepted' AND finished_at >= datetime('now', '-10 minutes') AS recent "
+                "SELECT agent_id, COALESCE(origin, 'unknown') AS origin "
                 "FROM trace_steps WHERE trace_id = ? ORDER BY step DESC LIMIT 1",
                 (trace_id,),
             ).fetchone()
-        if row and row["agent_id"] == agent_id and (
-            row["recent"] or (trace_id, row["step"]) in self._active_trace_steps
-        ):
-            return row["origin"]
-        return None
+        return row["origin"] if row and row["agent_id"] == agent_id else None
+
+    def set_trace_step_origin(self, trace_id: str, step: int, origin: str) -> None:
+        with self.conn() as c:
+            c.execute(
+                "UPDATE trace_steps SET origin = ? WHERE trace_id = ? AND step = ?",
+                (origin, trace_id, step),
+            )
 
     def finish_trace_step(
         self,

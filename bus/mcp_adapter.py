@@ -197,7 +197,9 @@ class BusMCPAdapter:
         # default, so slow skills can run to completion while short calls
         # still return quickly.
         _timeout = httpx.Timeout(self.default_timeout_s)
-        token_path = Path(os.environ.get("KHONLIANG_BUS_ORIGIN_TOKEN_FILE") or DEFAULT_ORIGIN_TOKEN_DIR / "mcp.token")
+        token_path = Path(
+            os.environ.get("KHONLIANG_BUS_ORIGIN_TOKEN_FILE") or DEFAULT_ORIGIN_TOKEN_DIR / "clients" / "mcp.token"
+        )
         try:
             headers = {"Authorization": f"Bearer {read_token(token_path)}"}
         except (OSError, ValueError):

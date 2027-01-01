@@ -163,20 +163,19 @@ class Orchestrator:
                         timeout=30.0,
                     )
                 else:
-                    with self.db.dispatching_trace_step(trace_id, i):
-                        r = await self._http.post(
-                            f"{callback_url}/v1/handle",
-                            json={
-                                "operation": operation,
-                                "args": resolved_args,
-                                "correlation_id": f"orch-{uuid.uuid4().hex[:8]}",
-                                "trace_id": trace_id,
-                                "session_id": None,
-                                "origin": "unknown",
-                                "principal": None,
-                            },
-                            timeout=30.0,
-                        )
+                    r = await self._http.post(
+                        f"{callback_url}/v1/handle",
+                        json={
+                            "operation": operation,
+                            "args": resolved_args,
+                            "correlation_id": f"orch-{uuid.uuid4().hex[:8]}",
+                            "trace_id": trace_id,
+                            "session_id": None,
+                            "origin": "unknown",
+                            "principal": None,
+                        },
+                        timeout=30.0,
+                    )
                 duration_ms = int((time.monotonic() - t0) * 1000)
 
                 if r.status_code == 200:
