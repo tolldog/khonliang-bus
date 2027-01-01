@@ -45,6 +45,7 @@ from urllib.parse import urlparse
 import httpx
 from mcp.server.fastmcp import Context, FastMCP
 
+from bus.origin_tokens import DEFAULT_ORIGIN_TOKEN_DIR, read_token
 from bus.response_envelope import (
     build_response_envelope,
     dumps_envelope,
@@ -196,24 +197,29 @@ class BusMCPAdapter:
         # default, so slow skills can run to completion while short calls
         # still return quickly.
         _timeout = httpx.Timeout(self.default_timeout_s)
+        token_path = Path(
+            os.environ.get("KHONLIANG_BUS_ORIGIN_TOKEN_FILE") or DEFAULT_ORIGIN_TOKEN_DIR / "clients" / "mcp.token"
+        )
+        try:
+            headers = {"Authorization": f"Bearer {read_token(token_path)}"}
+        except (OSError, ValueError):
+            headers = {}
+        # Connect to the bus directly, never through an ambient proxy that
+        # would also receive its credentials.
         if self._uds_path is not None:
             self._http = httpx.Client(
-                transport=httpx.HTTPTransport(uds=self._uds_path), timeout=_timeout
+                transport=httpx.HTTPTransport(uds=self._uds_path), timeout=_timeout, headers=headers, trust_env=False,
             )
             self._async_http = httpx.AsyncClient(
-                transport=httpx.AsyncHTTPTransport(uds=self._uds_path), timeout=_timeout
+                transport=httpx.AsyncHTTPTransport(uds=self._uds_path), timeout=_timeout, headers=headers, trust_env=False,
             )
         else:
-            # trust_env=False: connect to the bus directly, never through an
-            # ambient HTTP(S)_PROXY, which would also receive the bus token.
-            self._http = httpx.Client(timeout=_timeout, trust_env=False)
-            self._async_http = httpx.AsyncClient(timeout=_timeout, trust_env=False)
-        # The bus token authorizes the lifecycle tools (bus_start/stop/
-        # restart_agent) and is sent on those requests only; without it they
-        # report the bus's 401.
-        self._lifecycle_headers = (
-            {"Authorization": f"Bearer {bus_token}"} if bus_token else None
-        )
+            self._http = httpx.Client(timeout=_timeout, headers=headers, trust_env=False)
+            self._async_http = httpx.AsyncClient(timeout=_timeout, headers=headers, trust_env=False)
+        # Override the default origin bearer only on lifecycle calls. An empty
+        # value suppresses fallback to the origin bearer if no control token
+        # was configured.
+        self._lifecycle_headers = {"Authorization": f"Bearer {bus_token}" if bus_token else ""}
         self._closed = False
         self.mcp = FastMCP("khonliang-bus")
         self._registered_tools: set[str] = set()

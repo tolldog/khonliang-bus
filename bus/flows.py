@@ -102,7 +102,9 @@ class FlowEngine:
             # Find the agent to call
             agent = self._resolve_agent(agent_ref)
             if not agent:
-                self.db.record_trace_step(trace_id, i, agent_id=agent_ref, operation=operation)
+                trace_id = self.db.record_trace_step(
+                    trace_id, i, agent_id=agent_ref, operation=operation, new_trace=i == 1,
+                )
                 self.db.finish_trace_step(trace_id, i, status="failed", duration_ms=0, error=f"no healthy agent for {agent_ref}")
                 return {
                     "status": "partial",
@@ -114,12 +116,13 @@ class FlowEngine:
                 }
 
             # Execute the step
-            self.db.record_trace_step(trace_id, i, agent_id=agent["id"], operation=operation)
+            trace_id = self.db.record_trace_step(
+                trace_id, i, agent_id=agent["id"], operation=operation, origin="unknown", new_trace=i == 1,
+            )
             t0 = time.monotonic()
-
             try:
                 result = await self._call_agent(
-                    agent, operation, resolved_args, timeout=step_timeout,
+                    agent, operation, resolved_args, trace_id=trace_id, timeout=step_timeout,
                 )
                 duration_ms = int((time.monotonic() - t0) * 1000)
 
@@ -178,6 +181,8 @@ class FlowEngine:
         agent: dict,
         operation: str,
         args: dict,
+        *,
+        trace_id: str,
         timeout: float | None = None,
     ) -> dict:
         """Forward a request to an agent's callback URL.
@@ -195,6 +200,10 @@ class FlowEngine:
                 "operation": operation,
                 "args": args,
                 "correlation_id": correlation_id,
+                "trace_id": trace_id,
+                "session_id": None,
+                "origin": "unknown",
+                "principal": None,
             },
             timeout=resolved_timeout,
         )

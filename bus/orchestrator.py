@@ -140,7 +140,10 @@ class Orchestrator:
                 }
 
             # Record trace
-            self.db.record_trace_step(trace_id, i, agent_id=agent["id"], operation=operation, args=resolved_args)
+            trace_id = self.db.record_trace_step(
+                trace_id, i, agent_id=agent["id"], operation=operation,
+                args=resolved_args, origin="unknown", new_trace=i == 1,
+            )
             t0 = time.monotonic()
 
             # Execute via bus request
@@ -156,7 +159,6 @@ class Orchestrator:
                             "operation": operation,
                             "args": resolved_args,
                             "timeout": 30,
-                            "trace_id": trace_id,
                         },
                         timeout=30.0,
                     )
@@ -168,6 +170,9 @@ class Orchestrator:
                             "args": resolved_args,
                             "correlation_id": f"orch-{uuid.uuid4().hex[:8]}",
                             "trace_id": trace_id,
+                            "session_id": None,
+                            "origin": "unknown",
+                            "principal": None,
                         },
                         timeout=30.0,
                     )

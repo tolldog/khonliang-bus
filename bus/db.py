@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -189,7 +190,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 );
 
 -- Persistent: execution traces
-CREATE TABLE IF NOT EXISTS traces (
+CREATE TABLE IF NOT EXISTS trace_steps (
     trace_id     TEXT NOT NULL,
     step         INTEGER NOT NULL,
     agent_id     TEXT,
@@ -200,6 +201,8 @@ CREATE TABLE IF NOT EXISTS traces (
     status       TEXT,
     duration_ms  INTEGER,
     error        TEXT,
+    origin       TEXT,
+    principal    TEXT,
     PRIMARY KEY (trace_id, step)
 );
 
@@ -271,8 +274,32 @@ class BusDB:
 
     def _init_schema(self) -> None:
         with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            tables = {row[0] for row in c.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('traces', 'trace_steps')"
+            )}
+            if tables == {"traces"}:
+                c.execute("ALTER TABLE traces RENAME TO trace_steps")
             c.executescript(SCHEMA)
+            c.execute("BEGIN IMMEDIATE")
             self._migrate_registrations_launch_columns(c)
+            columns = {row[1] for row in c.execute("PRAGMA table_info(trace_steps)")}
+            if "origin" not in columns:
+                c.execute("ALTER TABLE trace_steps ADD COLUMN origin TEXT")
+            if "principal" not in columns:
+                c.execute("ALTER TABLE trace_steps ADD COLUMN principal TEXT")
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'traces'").fetchone():
+                # A rollback can recreate the legacy table while leaving
+                # migrated traces intact. The forward table wins collisions.
+                fields = (
+                    "trace_id, step, agent_id, operation, args, started_at, finished_at, status, duration_ms, error"
+                )
+                legacy = {row[1] for row in c.execute("PRAGMA table_info(traces)")}
+                for name in ("origin", "principal"):
+                    if name in legacy:
+                        fields += f", {name}"
+                c.execute(f"INSERT OR IGNORE INTO trace_steps ({fields}) SELECT {fields} FROM traces")
+                c.execute("DROP TABLE traces")
 
     @staticmethod
     def _migrate_registrations_launch_columns(c: sqlite3.Connection) -> None:
@@ -874,11 +901,44 @@ class BusDB:
         agent_id: str = "",
         operation: str = "",
         args: dict | None = None,
-    ) -> None:
+        *,
+        origin: str | None = None,
+        principal: str | None = None,
+        new_trace: bool = False,
+    ) -> str:
+        args_json = json.dumps(args) if args else None
+        with self.conn() as c:
+            if new_trace:
+                # A caller's suggested trace ID must not overwrite a live or
+                # completed trace; it may be used to identify a future parent.
+                while not c.execute(
+                    "INSERT INTO trace_steps (trace_id, step, agent_id, operation, args, origin, principal) "
+                    "SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM trace_steps WHERE trace_id = ?)",
+                    (trace_id, step, agent_id, operation, args_json, origin, principal, trace_id),
+                ).rowcount:
+                    trace_id = f"t-{uuid.uuid4().hex}"
+            else:
+                c.execute(
+                    "INSERT OR REPLACE INTO trace_steps (trace_id, step, agent_id, operation, args, origin, principal) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (trace_id, step, agent_id, operation, args_json, origin, principal),
+                )
+        return trace_id
+
+    def parent_trace_origin(self, trace_id: str, agent_id: str) -> str | None:
+        with self.conn() as c:
+            row = c.execute(
+                "SELECT agent_id, COALESCE(origin, 'unknown') AS origin "
+                "FROM trace_steps WHERE trace_id = ? ORDER BY step DESC LIMIT 1",
+                (trace_id,),
+            ).fetchone()
+        return row["origin"] if row and row["agent_id"] == agent_id else None
+
+    def set_trace_step_origin(self, trace_id: str, step: int, origin: str) -> None:
         with self.conn() as c:
             c.execute(
-                "INSERT OR REPLACE INTO traces (trace_id, step, agent_id, operation, args) VALUES (?, ?, ?, ?, ?)",
-                (trace_id, step, agent_id, operation, json.dumps(args) if args else None),
+                "UPDATE trace_steps SET origin = ? WHERE trace_id = ? AND step = ?",
+                (origin, trace_id, step),
             )
 
     def finish_trace_step(
@@ -891,14 +951,14 @@ class BusDB:
     ) -> None:
         with self.conn() as c:
             c.execute(
-                "UPDATE traces SET finished_at = datetime('now'), status = ?, duration_ms = ?, error = ? WHERE trace_id = ? AND step = ?",
+                "UPDATE trace_steps SET finished_at = datetime('now'), status = ?, duration_ms = ?, error = ? WHERE trace_id = ? AND step = ?",
                 (status, duration_ms, error, trace_id, step),
             )
 
     def get_trace(self, trace_id: str) -> list[dict[str, Any]]:
         with self.conn() as c:
             rows = c.execute(
-                "SELECT * FROM traces WHERE trace_id = ? ORDER BY step",
+                "SELECT * FROM trace_steps WHERE trace_id = ? ORDER BY step",
                 (trace_id,),
             ).fetchall()
             return [_row_to_dict(r) for r in rows]
