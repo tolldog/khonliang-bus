@@ -195,9 +195,10 @@ def test_server_token_refuses_empty(tmp_path):
         load_or_create_server_token(path)
 
 
-def test_server_token_refuses_non_ascii_or_multiword(tmp_path):
+@pytest.mark.parametrize("data", [b"two\nlines", b"invalid-\xff", "valid-utf8-é".encode("utf-8")])
+def test_server_token_refuses_non_ascii_or_multiword(tmp_path, data):
     path = tmp_path / "bus.token"
-    path.write_text("two\nlines")
+    path.write_bytes(data)
     path.chmod(0o600)
     with pytest.raises(SystemExit, match="printable-ASCII"):
         load_or_create_server_token(path)
@@ -246,11 +247,12 @@ def test_client_token_absent_default_is_none(tmp_path, monkeypatch):
     assert read_client_token() is None
 
 
-def test_client_token_rejects_malformed_without_echo(tmp_path, monkeypatch):
+@pytest.mark.parametrize("data", [b"secret part\r\ninjected", b"secret-\xff", "secret-é".encode("utf-8")])
+def test_client_token_rejects_malformed_without_echo(tmp_path, monkeypatch, data):
     path = tmp_path / "bus.token"
-    path.write_text("secret part\r\ninjected")
+    path.write_bytes(data)
     monkeypatch.setenv(TOKEN_FILE_ENV, str(path))
-    with pytest.raises(ValueError) as exc:
+    with pytest.raises(ValueError, match="printable-ASCII") as exc:
         read_client_token()
     assert "secret" not in str(exc.value)
 

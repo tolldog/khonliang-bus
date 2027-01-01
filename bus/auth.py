@@ -69,7 +69,7 @@ def load_or_create_server_token(path: Path) -> str:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as e:
         raise SystemExit(f"bus: cannot open token file {path}: {e}")
-    with os.fdopen(fd) as f:
+    with os.fdopen(fd, "rb") as f:
         st = os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode):
             raise SystemExit(f"bus: token file {path} is not a regular file")
@@ -80,7 +80,10 @@ def load_or_create_server_token(path: Path) -> str:
                 f"bus: token file {path} is accessible by group/other "
                 f"(mode {stat.S_IMODE(st.st_mode):o}); chmod 600 it"
             )
-        token = f.read().strip()
+        try:
+            token = f.read().decode("ascii").strip()
+        except UnicodeDecodeError:
+            raise SystemExit(f"bus: token file {path} must hold one printable-ASCII token") from None
     if not token:
         raise SystemExit(f"bus: token file {path} is empty")
     if not _TOKEN_RE.fullmatch(token):
@@ -126,7 +129,9 @@ def read_client_token(explicit: str | None = None) -> str | None:
     if path is None:
         return None
     try:
-        token = path.read_text(errors="replace").strip()
+        token = path.read_bytes().decode("ascii").strip()
+    except UnicodeDecodeError:
+        raise ValueError(f"bus token file {path} must hold one printable-ASCII token") from None
     except OSError:
         if configured:
             raise

@@ -14,7 +14,7 @@ from bus.db import BusDB
 from bus.mcp_adapter import BusMCPAdapter
 from bus.origin_tokens import CLIENT_ORIGINS, CLIENT_VERIFIERS, OriginTokens, _provision
 from bus.server import BusServer, _pid_argv, create_app
-from tests.conftest import register_test_agent
+from tests.conftest import BUS_AUTH, TEST_BUS_TOKEN, register_test_agent
 
 
 def _bearer(token):
@@ -44,7 +44,7 @@ def origin_bus(tmp_path, monkeypatch):
         (clients / f"{origin}.token").write_text(token + "\n")
         digests[origin] = hashlib.sha256(token.encode()).hexdigest()
     (clients / CLIENT_VERIFIERS).write_text(json.dumps(digests))
-    app = create_app(db.db_path, config={"origin_token_dir": directory})
+    app = create_app(db.db_path, config={"origin_token_dir": directory}, bus_token=TEST_BUS_TOKEN)
     original_post = httpx.AsyncClient.post
 
     async def post(self, url, **kwargs):
@@ -203,15 +203,15 @@ def test_replacing_install_rotates_and_revokes_token(origin_bus, remove_file):
     if remove_file:
         token_file.unlink()
     install = {"agent_type": "test", "id": "worker", "command": "replacement"}
-    assert client.post("/v1/install", json=install).json()["status"] == "installed"
+    assert client.post("/v1/install", json=install, headers=BUS_AUTH).json()["status"] == "installed"
     replacement = token_file.read_text().strip()
     assert replacement != original
     assert _request(client, headers=_bearer(original))["result"]["origin"] == "unknown"
     assert _request(client, headers=_bearer(replacement))["result"]["origin"] == "agent"
-    assert client.post("/v1/install", json=install).json()["status"] == "installed"
+    assert client.post("/v1/install", json=install, headers=BUS_AUTH).json()["status"] == "installed"
     assert token_file.read_text().strip() == replacement
     install["args"] = ["different-entrypoint"]
-    assert client.post("/v1/install", json=install).json()["status"] == "installed"
+    assert client.post("/v1/install", json=install, headers=BUS_AUTH).json()["status"] == "installed"
     assert _request(client, headers=_bearer(replacement))["result"]["origin"] == "unknown"
 
 
@@ -219,11 +219,13 @@ def test_reinstall_without_a_credential_does_not_require_writable_storage(tmp_pa
     blocked = tmp_path / "not-a-directory"
     blocked.write_text("occupied")
     db = BusDB(str(tmp_path / "bus.db"))
-    client = TestClient(create_app(db.db_path, config={"origin_token_dir": blocked / "credentials"}))
+    client = TestClient(create_app(
+        db.db_path, config={"origin_token_dir": blocked / "credentials"}, bus_token=TEST_BUS_TOKEN,
+    ))
     install = {"agent_type": "test", "id": "worker", "command": "original"}
-    assert client.post("/v1/install", json=install).json()["status"] == "installed"
+    assert client.post("/v1/install", json=install, headers=BUS_AUTH).json()["status"] == "installed"
     install["command"] = "replacement"
-    assert client.post("/v1/install", json=install).json()["status"] == "installed"
+    assert client.post("/v1/install", json=install, headers=BUS_AUTH).json()["status"] == "installed"
     assert db.get_installed_agent("worker")["command"] == "replacement"
 
 
@@ -236,7 +238,7 @@ def test_reinstall_fails_closed_when_existing_credential_cannot_rotate(origin_bu
 
     monkeypatch.setattr("bus.origin_tokens._publish_file", deny)
     reply = client.post(
-        "/v1/install", json={"agent_type": "test", "id": "worker", "command": "replacement"},
+        "/v1/install", json={"agent_type": "test", "id": "worker", "command": "replacement"}, headers=BUS_AUTH,
     ).json()
     assert reply["error"] == "could not rotate agent origin credential"
     assert db.get_installed_agent("worker")["command"] == "unused"

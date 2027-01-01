@@ -766,26 +766,38 @@ def test_lifecycle_tools_with_control_token_reach_bus(tmp_path):
     assert text.strip() == "installed-for-mcp: stop stopped"
 
 
-def test_bus_token_sent_only_on_lifecycle_requests():
+@pytest.mark.parametrize("control_token", [None, TEST_BUS_TOKEN])
+def test_lifecycle_overrides_origin_bearer(tmp_path, monkeypatch, control_token):
+    path = tmp_path / "mcp.token"
+    path.write_text("mcp-origin-credential\n")
+    monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN_FILE", str(path))
     seen: list[tuple[str, str | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append((request.url.path, request.headers.get("authorization")))
         if request.url.path.startswith("/v1/install/"):
             return httpx.Response(200, json={"id": "ghost", "status": "stopped"})
+        if request.url.path == "/v1/request":
+            return httpx.Response(200, json={"result": "ok"})
         return httpx.Response(200, json=[])
 
-    a = BusMCPAdapter("http://testserver", bus_token=TEST_BUS_TOKEN)
+    sync_client, async_client = httpx.Client, httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    with monkeypatch.context() as patch:
+        patch.setattr(httpx, "Client", lambda **kw: sync_client(transport=transport, **kw))
+        patch.setattr(httpx, "AsyncClient", lambda **kw: async_client(transport=transport, **kw))
+        a = BusMCPAdapter("http://testserver", bus_token=control_token)
     _async_clients_to_close.append(a._async_http)
-    a._async_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    _async_clients_to_close.append(a._async_http)
-    mcp = a.build()
-    text = _extract_text(asyncio.run(mcp.call_tool("bus_stop_agent", {"agent_id": "ghost"})))
-    assert text.strip() == "ghost: stop stopped"
-    assert seen[0] == ("/v1/install/ghost/stop", f"Bearer {TEST_BUS_TOKEN}")
-    others = seen[1:]
-    assert others, "refresh after stop should hit other bus routes"
-    assert all(auth is None for _, auth in others)
+    try:
+        mcp = a.build()
+        text = _extract_text(asyncio.run(mcp.call_tool("bus_stop_agent", {"agent_id": "ghost"})))
+        assert text.strip() == "ghost: stop stopped"
+        assert asyncio.run(a._async_request("ghost", "ping", {})) == {"result": "ok"}
+        control_header = f"Bearer {control_token}" if control_token else ""
+        assert [auth for route, auth in seen if route.startswith("/v1/install/")] == [control_header]
+        assert all(auth == "Bearer mcp-origin-credential" for route, auth in seen if not route.startswith("/v1/install/"))
+    finally:
+        a._http.close()
 
 
 def test_adapter_ignores_ambient_proxy(monkeypatch):
