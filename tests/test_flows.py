@@ -236,7 +236,7 @@ def test_execute_flow_forwards_step_timeout(flow_db, flow_engine):
     _register_agents(flow_db)
     captured: list[float | None] = []
 
-    async def recording_call_agent(agent, operation, args, timeout=None):
+    async def recording_call_agent(agent, operation, args, *, trace_id, timeout=None):
         captured.append(timeout)
         return {"result": {"echo": operation}}
 
@@ -256,7 +256,7 @@ def test_execute_flow_default_step_timeout_when_unset(flow_db, flow_engine):
     _register_agents(flow_db)
     captured: list[float | None] = []
 
-    async def recording_call_agent(agent, operation, args, timeout=None):
+    async def recording_call_agent(agent, operation, args, *, trace_id, timeout=None):
         captured.append(timeout)
         return {"result": {"echo": operation}}
 

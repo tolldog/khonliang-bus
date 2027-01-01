@@ -12,7 +12,7 @@ def test_schema_creates_all_tables(db):
         ).fetchall()}
     expected = {
         "installed_agents", "registrations", "skills", "flows",
-        "messages", "subscriptions", "dead_letters", "sessions", "traces",
+        "messages", "subscriptions", "dead_letters", "sessions", "trace_steps",
         "artifacts", "feedback_reports",
     }
     assert expected.issubset(tables)

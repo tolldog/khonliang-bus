@@ -37,6 +37,7 @@ from bus.auth import bearer_matches
 from bus.db import BusDB
 from bus.flows import FlowEngine
 from bus.orchestrator import Orchestrator
+from bus.origin_tokens import DEFAULT_ORIGIN_TOKEN_DIR, TRUSTED_ORIGINS, OriginTokens
 from bus.scheduler import SchedulerIntegration
 from bus.versions import validate_collaboration_requirements
 from bus.webhooks import build_topic, summarize, verify_signature
@@ -160,6 +161,7 @@ class RequestMessage(BaseModel):
     args: dict[str, Any] = {}
     timeout: float = 30.0
     trace_id: str = ""
+    parent_trace_id: str | None = None
     session_id: str | None = None
     response_mode: str = "raw"  # validated in handle_request
     async_mode: bool = False
@@ -319,6 +321,7 @@ class BusServer:
     def __init__(self, db: BusDB, config: dict[str, Any] | None = None):
         self.db = db
         self.config = config or {}
+        self.origin_tokens = OriginTokens(self.config.get("origin_token_dir", DEFAULT_ORIGIN_TOKEN_DIR))
         self._processes: dict[str, subprocess.Popen] = {}  # agent_id → process
         # FastAPI runs sync ``def`` lifecycle handlers (install/start/stop/
         # restart) in a thread pool while the supervisor loop runs on the
@@ -1242,6 +1245,7 @@ class BusServer:
         # install cold-start-disabled (fr_khonliang-bus_c81f7ab5).
         self._lazy_suppressed.discard(agent_id)
         if self.db.uninstall_agent(agent_id):
+            self.origin_tokens.remove_agent(agent_id)
             self.db.deregister_agent(agent_id)
             logger.info("Uninstalled agent %s", agent_id)
             return {"id": agent_id, "status": "uninstalled"}
@@ -1543,7 +1547,14 @@ class BusServer:
         # Empty string = explicit "L0 disabled" sentinel: a bus-spawned log
         # agent must FAIL CLOSED (nothing to tail) rather than tail a fresh
         # default dir and serve misleading empty results.
-        child_env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+        child_env = _origin_free_env()
+        child_env["PYTHONUNBUFFERED"] = "1"
+        # Only the canonical install may use an agent's credential. A launch
+        # that happens to supply an installed ID is not enough.
+        if self.db.get_installed_agent(agent_id) == installed:
+            token = self.origin_tokens.agent_token(agent_id)
+            if token is not None:
+                child_env["KHONLIANG_BUS_ORIGIN_TOKEN"] = token
         child_env["KHONLIANG_BUS_LOG_DIR"] = (
             str(self._agent_log_dir) if self._agent_log_dir is not None else ""
         )
@@ -1688,8 +1699,14 @@ class BusServer:
 
     # -- request/reply --
 
-    async def handle_request(self, req: RequestMessage) -> dict:
-        trace_id = req.trace_id or f"t-{uuid.uuid4().hex[:8]}"
+    async def handle_request(self, req: RequestMessage, authorization: str | None = None) -> dict:
+        trace_id = req.trace_id or f"t-{uuid.uuid4().hex}"
+        origin, principal = self.origin_tokens.identify(authorization)
+        if origin == "agent" and principal is not None and req.parent_trace_id:
+            inherited = self.db.parent_trace_origin(req.parent_trace_id, principal)
+            if inherited is not None and inherited not in TRUSTED_ORIGINS:
+                origin = inherited
+        identity = (origin, principal)
 
         if req.response_mode not in VALID_RESPONSE_MODES:
             return {"error": f"invalid response_mode: {req.response_mode!r}. Must be one of {VALID_RESPONSE_MODES}", "trace_id": trace_id}
@@ -1757,8 +1774,10 @@ class BusServer:
         # no-healthy; type-based routing still excludes it via reconcile_liveness.
         agent_id = reg["id"]
 
-        # Record trace (include args for push-back replay)
-        self.db.record_trace_step(trace_id, step=1, agent_id=agent_id, operation=req.operation, args=req.args)
+        trace_id = self.db.record_trace_step(
+            trace_id, step=1, agent_id=agent_id, operation=req.operation, args=req.args,
+            origin=origin, principal=principal, new_trace=True,
+        )
         t0 = time.monotonic()
         correlation_id = f"req-{uuid.uuid4().hex[:12]}"
 
@@ -1779,6 +1798,7 @@ class BusServer:
                     trace_id=trace_id,
                     correlation_id=correlation_id,
                     artifact_id=artifact_id,
+                    identity=identity,
                 )
             )
             self._async_request_tasks.add(task)
@@ -1795,14 +1815,16 @@ class BusServer:
                 "message": "request accepted; result artifact will be created when complete",
             }
 
-        return await self._dispatch_resolved_request(
-            req=req,
-            reg=reg,
-            agent_id=agent_id,
-            trace_id=trace_id,
-            correlation_id=correlation_id,
-            t0=t0,
-        )
+        with self.db.dispatching_trace_step(trace_id, 1):
+            return await self._dispatch_resolved_request(
+                req=req,
+                reg=reg,
+                agent_id=agent_id,
+                trace_id=trace_id,
+                correlation_id=correlation_id,
+                identity=identity,
+                t0=t0,
+            )
 
     async def _run_async_request_task(
         self,
@@ -1813,6 +1835,7 @@ class BusServer:
         trace_id: str,
         correlation_id: str,
         artifact_id: str,
+        identity: tuple[str, str | None],
     ) -> None:
         async with self._async_request_semaphore:
             await self._complete_async_request(
@@ -1822,6 +1845,7 @@ class BusServer:
                 trace_id=trace_id,
                 correlation_id=correlation_id,
                 artifact_id=artifact_id,
+                identity=identity,
             )
 
     async def _complete_async_request(
@@ -1833,17 +1857,20 @@ class BusServer:
         trace_id: str,
         correlation_id: str,
         artifact_id: str,
+        identity: tuple[str, str | None],
     ) -> None:
         t0 = time.monotonic()
         try:
-            response = await self._dispatch_resolved_request(
-                req=req,
-                reg=reg,
-                agent_id=agent_id,
-                trace_id=trace_id,
-                correlation_id=correlation_id,
-                t0=t0,
-            )
+            with self.db.dispatching_trace_step(trace_id, 1):
+                response = await self._dispatch_resolved_request(
+                    req=req,
+                    reg=reg,
+                    agent_id=agent_id,
+                    trace_id=trace_id,
+                    correlation_id=correlation_id,
+                    identity=identity,
+                    t0=t0,
+                )
         except Exception as e:
             duration_ms = int((time.monotonic() - t0) * 1000)
             self.db.finish_trace_step(
@@ -1872,8 +1899,10 @@ class BusServer:
         agent_id: str,
         trace_id: str,
         correlation_id: str,
+        identity: tuple[str, str | None],
         t0: float,
     ) -> dict:
+        origin, principal = identity
         # Prefer WebSocket if the agent is connected that way
         if self.is_agent_ws_connected(agent_id):
             result = await self.send_request_to_agent_ws(
@@ -1885,6 +1914,8 @@ class BusServer:
                 session_id=req.session_id,
                 response_mode=req.response_mode,
                 timeout=req.timeout,
+                origin=origin,
+                principal=principal,
             )
             duration_ms = int((time.monotonic() - t0) * 1000)
             if "error" in result:
@@ -1909,6 +1940,8 @@ class BusServer:
             "correlation_id": correlation_id,
             "trace_id": trace_id,
             "session_id": req.session_id,
+            "origin": origin,
+            "principal": principal,
             "response_mode": req.response_mode,
         }
 
@@ -3264,6 +3297,9 @@ class BusServer:
         session_id: str | None = None,
         response_mode: str = "raw",
         timeout: float = 30.0,
+        *,
+        origin: str = "unknown",
+        principal: str | None = None,
     ) -> dict:
         """Send a request to an agent over its WebSocket connection."""
         ws = self._agent_connections.get(agent_id)
@@ -3284,6 +3320,8 @@ class BusServer:
                 "correlation_id": correlation_id,
                 "trace_id": trace_id,
                 "session_id": session_id,
+                "origin": origin,
+                "principal": principal,
                 "response_mode": response_mode,
             })
         except Exception:
@@ -3481,6 +3519,13 @@ def _maybe_redact_provenance(payload: dict, redact: bool) -> dict:
     return payload
 
 
+def _origin_free_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("KHONLIANG_BUS_ORIGIN_TOKEN", None)
+    env.pop("KHONLIANG_BUS_ORIGIN_TOKEN_FILE", None)
+    return env
+
+
 def _pid_argv(pid: int) -> list[str] | None:
     """argv of a running process, or None when it can't be read."""
     try:
@@ -3494,7 +3539,7 @@ def _pid_argv(pid: int) -> list[str] | None:
     try:
         out = subprocess.run(
             ["ps", "-ww", "-o", "command=", "-p", str(pid)],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=5, env=_origin_free_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -3622,6 +3667,7 @@ def create_app(
             # refcount would never reach 0 (no shutdown, boot skipped for the
             # next listener) in exactly the failure case this guards.
             if bus._lifespan_count == 1:
+                bus.origin_tokens.load([agent["id"] for agent in db.get_installed_agents()])
                 bus.reconcile_on_boot()
                 bus.autostart_installed_agents()
                 bus.start_supervisor()
@@ -3887,8 +3933,8 @@ def create_app(
     # -- request/reply --
 
     @app.post("/v1/request")
-    async def request(req: RequestMessage):
-        return await bus.handle_request(req)
+    async def request(req: RequestMessage, http_request: Request):
+        return await bus.handle_request(req, http_request.headers.get("authorization"))
 
     # -- pub/sub --
 

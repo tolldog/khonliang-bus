@@ -20,6 +20,7 @@ from pathlib import Path
 import uvicorn
 
 from bus.auth import TOKEN_FILE_ENV, bearer_matches, load_or_create_server_token, resolve_token_path
+from bus.origin_tokens import DEFAULT_ORIGIN_TOKEN_DIR
 from bus.server import create_app
 
 logger = logging.getLogger("bus")
@@ -239,6 +240,11 @@ def main():
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--db", default="data/bus.db")
     parser.add_argument(
+        "--origin-token-dir",
+        default=os.environ.get("KHONLIANG_BUS_ORIGIN_TOKEN_DIR", str(DEFAULT_ORIGIN_TOKEN_DIR)),
+        help="Origin token directory (env: KHONLIANG_BUS_ORIGIN_TOKEN_DIR).",
+    )
+    parser.add_argument(
         "--uds",
         default=None,
         help=f"Unix domain socket path (default: {DEFAULT_SOCK_PATH}).",
@@ -359,6 +365,7 @@ def main():
         db_path=args.db,
         config={
             "bus_url": bus_url,
+            "origin_token_dir": args.origin_token_dir,
             "provenance_disclose_full": args.provenance_disclose_full,
             # L0 fleet logging (empty string disables → agents spawn to DEVNULL).
             "agent_log_dir": log_dir or None,

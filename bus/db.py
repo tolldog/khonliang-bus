@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -189,7 +190,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 );
 
 -- Persistent: execution traces
-CREATE TABLE IF NOT EXISTS traces (
+CREATE TABLE IF NOT EXISTS trace_steps (
     trace_id     TEXT NOT NULL,
     step         INTEGER NOT NULL,
     agent_id     TEXT,
@@ -200,6 +201,8 @@ CREATE TABLE IF NOT EXISTS traces (
     status       TEXT,
     duration_ms  INTEGER,
     error        TEXT,
+    origin       TEXT,
+    principal    TEXT,
     PRIMARY KEY (trace_id, step)
 );
 
@@ -266,13 +269,21 @@ class BusDB:
 
     def __init__(self, db_path: str = "data/bus.db"):
         self.db_path = db_path
+        self._active_trace_steps: set[tuple[str, int]] = set()
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
     def _init_schema(self) -> None:
         with self.conn() as c:
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'traces'").fetchone():
+                c.execute("ALTER TABLE traces RENAME TO trace_steps")
             c.executescript(SCHEMA)
             self._migrate_registrations_launch_columns(c)
+            columns = {row[1] for row in c.execute("PRAGMA table_info(trace_steps)")}
+            if "origin" not in columns:
+                c.execute("ALTER TABLE trace_steps ADD COLUMN origin TEXT")
+            if "principal" not in columns:
+                c.execute("ALTER TABLE trace_steps ADD COLUMN principal TEXT")
 
     @staticmethod
     def _migrate_registrations_launch_columns(c: sqlite3.Connection) -> None:
@@ -874,12 +885,52 @@ class BusDB:
         agent_id: str = "",
         operation: str = "",
         args: dict | None = None,
-    ) -> None:
+        *,
+        origin: str | None = None,
+        principal: str | None = None,
+        new_trace: bool = False,
+    ) -> str:
+        args_json = json.dumps(args) if args else None
         with self.conn() as c:
-            c.execute(
-                "INSERT OR REPLACE INTO traces (trace_id, step, agent_id, operation, args) VALUES (?, ?, ?, ?, ?)",
-                (trace_id, step, agent_id, operation, json.dumps(args) if args else None),
-            )
+            if new_trace:
+                # A caller's suggested trace ID must not overwrite a live or
+                # completed trace; it may be used to identify a future parent.
+                while not c.execute(
+                    "INSERT INTO trace_steps (trace_id, step, agent_id, operation, args, origin, principal) "
+                    "SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM trace_steps WHERE trace_id = ?)",
+                    (trace_id, step, agent_id, operation, args_json, origin, principal, trace_id),
+                ).rowcount:
+                    trace_id = f"t-{uuid.uuid4().hex}"
+            else:
+                c.execute(
+                    "INSERT OR REPLACE INTO trace_steps (trace_id, step, agent_id, operation, args, origin, principal) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (trace_id, step, agent_id, operation, args_json, origin, principal),
+                )
+        return trace_id
+
+    @contextmanager
+    def dispatching_trace_step(self, trace_id: str, step: int):
+        hop = (trace_id, step)
+        self._active_trace_steps.add(hop)
+        try:
+            yield
+        finally:
+            self._active_trace_steps.discard(hop)
+
+    def parent_trace_origin(self, trace_id: str, agent_id: str) -> str | None:
+        with self.conn() as c:
+            row = c.execute(
+                "SELECT step, agent_id, origin, "
+                "status != 'accepted' AND finished_at >= datetime('now', '-10 minutes') AS recent "
+                "FROM trace_steps WHERE trace_id = ? ORDER BY step DESC LIMIT 1",
+                (trace_id,),
+            ).fetchone()
+        if row and row["agent_id"] == agent_id and (
+            row["recent"] or (trace_id, row["step"]) in self._active_trace_steps
+        ):
+            return row["origin"]
+        return None
 
     def finish_trace_step(
         self,
@@ -891,14 +942,14 @@ class BusDB:
     ) -> None:
         with self.conn() as c:
             c.execute(
-                "UPDATE traces SET finished_at = datetime('now'), status = ?, duration_ms = ?, error = ? WHERE trace_id = ? AND step = ?",
+                "UPDATE trace_steps SET finished_at = datetime('now'), status = ?, duration_ms = ?, error = ? WHERE trace_id = ? AND step = ?",
                 (status, duration_ms, error, trace_id, step),
             )
 
     def get_trace(self, trace_id: str) -> list[dict[str, Any]]:
         with self.conn() as c:
             rows = c.execute(
-                "SELECT * FROM traces WHERE trace_id = ? ORDER BY step",
+                "SELECT * FROM trace_steps WHERE trace_id = ? ORDER BY step",
                 (trace_id,),
             ).fetchall()
             return [_row_to_dict(r) for r in rows]

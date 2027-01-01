@@ -185,8 +185,10 @@ def test_agent_ws_request_round_trip(tmp_path):
 
 def test_agent_ws_async_request_creates_result_artifact(tmp_path):
     """Async requests return a receipt and persist the eventual result."""
-    app = create_app(db_path=str(tmp_path / "test.db"))
+    directory = tmp_path / "tokens"
+    app = create_app(db_path=str(tmp_path / "test.db"), config={"origin_token_dir": directory})
     registered = threading.Event()
+    observed = {}
 
     def agent(ws):
         ws.send_json({
@@ -201,6 +203,7 @@ def test_agent_ws_async_request_creates_result_artifact(tmp_path):
         msg = ws.receive_json()
         assert msg["type"] == "request"
         assert msg["operation"] == "echo"
+        observed.update(msg)
         ws.send_json({
             "type": "response",
             "correlation_id": msg["correlation_id"],
@@ -219,7 +222,8 @@ def test_agent_ws_async_request_creates_result_artifact(tmp_path):
                 "args": {"msg": "hello"},
                 "timeout": 5.0,
                 "async_mode": True,
-            }).json()
+                "session_id": "async-session",
+            }, headers={"Authorization": f"Bearer {(directory / 'mcp.token').read_text().strip()}"}).json()
 
             assert receipt["status"] == "accepted"
             assert receipt["trace_id"].startswith("t-")
@@ -232,6 +236,10 @@ def test_agent_ws_async_request_creates_result_artifact(tmp_path):
 
             t.join(timeout=5)
             assert not t.is_alive(), "agent thread did not finish in time"
+            assert (observed["origin"], observed["principal"]) == ("mcp", "mcp")
+            assert (observed["trace_id"], observed["session_id"]) == (receipt["trace_id"], "async-session")
+            trace, = client.get(f"/v1/trace/{receipt['trace_id']}").json()
+            assert (trace["origin"], trace["principal"]) == ("mcp", "mcp")
 
             deadline = time.monotonic() + 5
             meta = {"error": "artifact not found"}
