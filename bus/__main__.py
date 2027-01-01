@@ -19,6 +19,7 @@ from pathlib import Path
 
 import uvicorn
 
+from bus.auth import TOKEN_FILE_ENV, bearer_matches, load_or_create_server_token, resolve_token_path
 from bus.server import create_app
 
 logger = logging.getLogger("bus")
@@ -275,6 +276,26 @@ def main():
             "reachable from untrusted networks."
         ),
     )
+    # bug_khonliang-bus_bd5d7d30: the agent lifecycle routes require this token.
+    parser.add_argument(
+        "--token-file",
+        default=None,
+        help=(
+            "Bus token file for the agent lifecycle routes (install, uninstall, "
+            f"start, stop, restart). Default: env {TOKEN_FILE_ENV}, then "
+            "~/.khonliang/bus.token. Created with mode 0600 on first start; "
+            "the bus refuses to start if it is readable by group/other."
+        ),
+    )
+    parser.add_argument(
+        "--control-token-file",
+        type=Path,
+        default=os.environ.get("KHONLIANG_BUS_CONTROL_TOKEN_FILE") or None,
+        help=(
+            "Optional separate bus token file authorizing only start, stop and restart. "
+            "Default: KHONLIANG_BUS_CONTROL_TOKEN_FILE."
+        ),
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -314,6 +335,26 @@ def main():
 
     bus_url = _resolve_self_url(tcp, uds_path)
 
+    token_path = resolve_token_path(args.token_file)
+    if token_path is None:
+        raise SystemExit(f"bus: no home directory; pass --token-file or set {TOKEN_FILE_ENV}")
+    try:
+        bus_token = load_or_create_server_token(token_path)
+    except OSError as e:
+        raise SystemExit(f"bus: cannot prepare token file {token_path}: {e}")
+    logger.info("bus: lifecycle routes require the token in %s", token_path)
+
+    control_token = None
+    if args.control_token_file is not None:
+        control_token_path = args.control_token_file.expanduser()
+        try:
+            control_token = load_or_create_server_token(control_token_path)
+        except OSError as e:
+            raise SystemExit(f"bus: cannot prepare control token file {control_token_path}: {e}")
+        if bearer_matches(f"Bearer {control_token}", bus_token):
+            raise SystemExit("bus: --control-token-file must hold a distinct token")
+        logger.info("bus: the token in %s allows only start, stop and restart", control_token_path)
+
     app = create_app(
         db_path=args.db,
         config={
@@ -323,6 +364,8 @@ def main():
             "agent_log_dir": log_dir or None,
             "agent_log_max_bytes": os.environ.get("KHONLIANG_BUS_LOG_MAX_BYTES", 50_000_000),
         },
+        bus_token=bus_token,
+        control_token=control_token,
     )
     asyncio.run(_serve(app, tcp, uds_path))
 
