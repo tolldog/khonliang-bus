@@ -195,10 +195,13 @@ def test_http_callback_trace_cannot_parent_a_trusted_request(origin_bus, monkeyp
     assert (child["result"]["origin"], child["result"]["principal"]) == ("unknown", "worker")
 
 
-def test_replacing_install_rotates_and_revokes_token(origin_bus):
+@pytest.mark.parametrize("remove_file", [False, True])
+def test_replacing_install_rotates_and_revokes_token(origin_bus, remove_file):
     client, _, directory = origin_bus
     token_file = directory / "agents" / "agent-worker.token"
     original = token_file.read_text().strip()
+    if remove_file:
+        token_file.unlink()
     install = {"agent_type": "test", "id": "worker", "command": "replacement"}
     assert client.post("/v1/install", json=install).json()["status"] == "installed"
     replacement = token_file.read_text().strip()
@@ -210,6 +213,34 @@ def test_replacing_install_rotates_and_revokes_token(origin_bus):
     install["args"] = ["different-entrypoint"]
     assert client.post("/v1/install", json=install).json()["status"] == "installed"
     assert _request(client, headers=_bearer(replacement))["result"]["origin"] == "unknown"
+
+
+def test_reinstall_without_a_credential_does_not_require_writable_storage(tmp_path):
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("occupied")
+    db = BusDB(str(tmp_path / "bus.db"))
+    client = TestClient(create_app(db.db_path, config={"origin_token_dir": blocked / "credentials"}))
+    install = {"agent_type": "test", "id": "worker", "command": "original"}
+    assert client.post("/v1/install", json=install).json()["status"] == "installed"
+    install["command"] = "replacement"
+    assert client.post("/v1/install", json=install).json()["status"] == "installed"
+    assert db.get_installed_agent("worker")["command"] == "replacement"
+
+
+def test_reinstall_fails_closed_when_existing_credential_cannot_rotate(origin_bus, monkeypatch):
+    client, db, directory = origin_bus
+    original = (directory / "agents" / "agent-worker.token").read_text().strip()
+
+    def deny(*args, **kwargs):
+        raise PermissionError
+
+    monkeypatch.setattr("bus.origin_tokens._publish_file", deny)
+    reply = client.post(
+        "/v1/install", json={"agent_type": "test", "id": "worker", "command": "replacement"},
+    ).json()
+    assert reply["error"] == "could not rotate agent origin credential"
+    assert db.get_installed_agent("worker")["command"] == "unused"
+    assert _request(client, headers=_bearer(original))["result"]["origin"] == "agent"
 
 
 @pytest.mark.parametrize("source", ["override", "default", "missing"])

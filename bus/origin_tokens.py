@@ -121,15 +121,19 @@ class OriginTokens:
             return self._load_agent(agent_id)
 
     def rotate_agent(self, agent_id: str) -> None:
-        # Keep the old mapping if the disk update fails; the caller must not
-        # replace the install in that case.
+        # Only require writable storage when there is a credential to replace.
+        # Keep the old mapping if rotation fails; the install must then fail.
         with self._lock:
+            path = self.agent_directory / _agent_file(agent_id)
+            if agent_id not in self._agent_digests:
+                try:
+                    path.lstat()
+                except (FileNotFoundError, NotADirectoryError):
+                    self._forget_agent(agent_id)
+                    return
             self.agent_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             token = secrets.token_urlsafe(32)
-            _publish_file(
-                self.agent_directory / _agent_file(agent_id), token.encode("ascii") + b"\n",
-                mode=0o600, replace=True,
-            )
+            _publish_file(path, token.encode("ascii") + b"\n", mode=0o600, replace=True)
             self._forget_agent(agent_id)
             digest = _digest(token)
             self._agent_digests[agent_id] = digest
