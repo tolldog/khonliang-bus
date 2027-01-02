@@ -1465,7 +1465,8 @@ class BusServer:
         # A 'disconnected' row whose pid is still alive is a process that lost
         # its socket (e.g. across a bus restart) and is reconnecting — spawning
         # would duplicate it, so only poll for it to re-register.
-        if not self._lazy_process_alive(agent_id) and not self._registered_pid_alive(agent_id):
+        trusted_pid = self._trusted_registration_pid(reg)
+        if not self._lazy_process_alive(agent_id) and not (trusted_pid > 0 and _pid_alive(trusted_pid)):
             # A stale (unreachable) registration would make start_agent's
             # pid-derived 'already_running' guard no-op without spawning — clear
             # it first so the launch actually happens.
@@ -3160,11 +3161,15 @@ class BusServer:
                     if current is not None and not (authenticated and current[1] in (None, principal)):
                         await reject_registration("agent already has a live connection")
                         return
+                    pid = data.get("pid", 0)
                     if not authenticated:
                         reg = self.db.get_registration(claimed_id)
                         if reg and reg["status"] == "healthy" and reg["callback_url"].startswith(("http://", "https://")):
                             await reject_registration("agent already has a healthy HTTP registration")
                             return
+                        # Retain a verified legacy PID for boot adoption, not routing or recovery.
+                        if not (type(pid) is int and pid > 0 and _pid_runs_agent(pid, claimed_id)):
+                            pid = 0
                     agent_id = claimed_id
                     registered_type = self._resolve_agent_type(agent_id, data.get("agent_type"))
                     # Store registration in DB.
@@ -3177,7 +3182,7 @@ class BusServer:
                         agent_id=agent_id,
                         agent_type=registered_type,
                         callback_url=f"ws://connected",  # WebSocket — no callback URL needed
-                        pid=data.get("pid", 0) if authenticated else 0,
+                        pid=pid,
                         version=data.get("version", ""),
                         skills=data.get("skills", []),
                         collaborations=data.get("collaborations", []),
@@ -3339,8 +3344,9 @@ class BusServer:
         return int(reg["pid"]) if reg is not None and reg["type_routable"] else 0
 
     def _registered_pid_alive(self, agent_id: str) -> bool:
-        pid = self._trusted_registration_pid(self.db.get_registration(agent_id))
-        return pid > 0 and _pid_alive(pid)
+        reg = self.db.get_registration(agent_id)
+        pid = int(reg["pid"]) if reg is not None else 0
+        return pid > 0 and _pid_alive(pid) and _pid_runs_agent(pid, agent_id)
 
     async def send_request_to_agent_ws(
         self,

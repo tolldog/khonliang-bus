@@ -63,15 +63,16 @@ def _wait_dead(pid: int, timeout: float = 10.0) -> bool:
     return False
 
 
-def test_ws_drop_keeps_live_agent_and_next_boot_adopts_it(tmp_path, procs):
-    """The old bus's shutdown drops the socket; the row must survive so the new
-    bus's autostart skips (adopts) the still-running agent instead of spawning."""
+@pytest.mark.parametrize("authenticated", [True, False], ids=["authenticated", "legacy-warn"])
+def test_ws_drop_keeps_live_agent_and_next_boot_adopts_it(tmp_path, procs, authenticated):
+    """Adopt a verified survivor rather than spawning a second copy."""
     survivor = procs("--id", "a1")
     app = create_app(db_path=str(tmp_path / "bus.db"))
     with TestClient(app) as client:
-        with client.websocket_connect("/v1/agent", headers=agent_auth(client, "a1")) as ws:
+        headers = agent_auth(client, "a1") if authenticated else {}
+        with client.websocket_connect("/v1/agent", headers=headers) as ws:
             ws.send_json({"type": "register", "id": "a1", "pid": survivor.pid, "skills": []})
-            ws.receive_json()
+            assert ws.receive_json()["type"] == "registered"
         reg = {s["id"]: s for s in client.get("/v1/services").json()}["a1"]
         assert reg["status"] == "disconnected"
 
@@ -86,6 +87,16 @@ def test_ws_drop_keeps_live_agent_and_next_boot_adopts_it(tmp_path, procs):
         assert "a1" not in bus._processes
     finally:
         bus._stop_process("a1")
+
+
+def test_warn_socket_cannot_claim_another_agents_pid(tmp_path, procs):
+    other = procs("--id", "a2")
+    client = TestClient(create_app(db_path=str(tmp_path / "bus.db")))
+    with client.websocket_connect("/v1/agent") as ws:
+        ws.send_json({"type": "register", "id": "a1", "pid": other.pid})
+        assert ws.receive_json()["type"] == "registered"
+        assert client.get("/v1/services").json()[0]["pid"] == 0
+    assert client.get("/v1/services").json() == []
 
 
 def test_request_to_disconnected_agent_fails_fast_and_keeps_row(tmp_path, procs):
