@@ -120,26 +120,27 @@ def test_lazy_reachable_matrix(tmp_path, monkeypatch):
 
     assert bus._lazy_agent_reachable("a", None) is False  # no reg → not reachable
 
+    pid_reg = {"pid": 4242, "status": "healthy", "type_routable": 1}
     monkeypatch.setattr(srv, "_pid_alive", lambda pid: False)
-    assert bus._lazy_agent_reachable("a", {"pid": 4242, "status": "healthy"}) is False  # dead pid
+    assert bus._lazy_agent_reachable("a", pid_reg) is False  # dead pid
     monkeypatch.setattr(srv, "_pid_alive", lambda pid: True)
-    assert bus._lazy_agent_reachable("a", {"pid": 4242, "status": "healthy"}) is True   # live pid
+    assert bus._lazy_agent_reachable("a", pid_reg) is True   # live pid
 
-    monkeypatch.setattr(bus, "is_agent_ws_connected", lambda aid: True)
-    assert bus._lazy_agent_reachable("a", {"pid": 0, "status": "healthy"}) is True   # WS live
-    monkeypatch.setattr(bus, "is_agent_ws_connected", lambda aid: False)
-    assert bus._lazy_agent_reachable("a", {"pid": 0, "status": "healthy"}) is False  # pid0, no ws, no proc
+    pidless = {"pid": 0, "status": "healthy", "type_routable": 1}
+    bus._agent_connections["a"] = (object(), "a")
+    assert bus._lazy_agent_reachable("a", pidless) is True   # authenticated WS
+    del bus._agent_connections["a"]
+    assert bus._lazy_agent_reachable("a", pidless) is False  # no WS or process
     bus._processes["a"] = _FakePopen(alive=True)
-    assert bus._lazy_agent_reachable("a", {"pid": 0, "status": "healthy"}) is True   # live spawned process
+    assert bus._lazy_agent_reachable("a", pidless) is True   # live spawned process
 
 
-async def test_do_lazy_launch_no_duplicate_when_process_alive(tmp_path, monkeypatch):
+async def test_do_lazy_launch_no_duplicate_when_process_alive(tmp_path):
     """If a spawned process is still alive but its registration dropped,
     _do_lazy_launch must NOT spawn a second one — it polls for the existing
     process to (re)register."""
     bus = _bus(tmp_path, lazy_eligible=["a"], lazy_launch_timeout_s=0.05)
     _install(bus.db, "a")
-    monkeypatch.setattr(bus, "is_agent_ws_connected", lambda aid: False)
     bus._processes["a"] = _FakePopen(alive=True)  # running; reg dropped
     calls: list[str] = []
     bus._start_process = lambda inst: calls.append(inst["id"])
@@ -205,7 +206,7 @@ async def test_lazy_launch_timeout_clears_stale_registration(tmp_path, monkeypat
     assert bus.db.get_registration("a") is None  # stale row cleared
 
 
-async def test_do_lazy_launch_clears_stale_ws_reg_and_spawns(tmp_path, monkeypatch):
+async def test_do_lazy_launch_clears_stale_ws_reg_and_spawns(tmp_path):
     """A stale pid=0 WS registration from a prior exited instance must be cleared
     so start_agent actually spawns — otherwise its pid-derived already_running
     guard would no-op and never relaunch."""
@@ -213,7 +214,6 @@ async def test_do_lazy_launch_clears_stale_ws_reg_and_spawns(tmp_path, monkeypat
     _install(bus.db, "a")
     # Stale row: registered pid=0, but no WS connection and no live process → down.
     bus.db.register_agent(agent_id="a", agent_type="test", callback_url="ws", pid=0)
-    monkeypatch.setattr(bus, "is_agent_ws_connected", lambda aid: False)
     calls = _patch_launch(bus, register=True)  # spawn re-registers it live
 
     result = await bus._do_lazy_launch("a")
@@ -222,13 +222,24 @@ async def test_do_lazy_launch_clears_stale_ws_reg_and_spawns(tmp_path, monkeypat
     assert calls == ["a"]  # actually spawned (not a no-op already_running)
 
 
-async def test_do_lazy_launch_pid0_reg_without_reachability_times_out(tmp_path, monkeypatch):
+async def test_lazy_launch_ignores_untrusted_socket_and_claimed_live_pid(tmp_path, monkeypatch):
+    bus = _bus(tmp_path, lazy_eligible=["a"])
+    _install(bus.db, "a")
+    bus._agent_connections["a"] = (object(), None)
+    bus.db.register_agent("a", "test", "ws://connected", pid=4242, type_routable=False)
+    monkeypatch.setattr("bus.server._pid_alive", lambda pid: True)
+    started = _patch_launch(bus, register=True)
+
+    assert await bus._do_lazy_launch("a") == {}
+    assert started == ["a"]
+
+
+async def test_do_lazy_launch_pid0_reg_without_reachability_times_out(tmp_path):
     """A pid=0 WS row whose socket dropped is non-dead but NOT reachable — the
     poll must not report success (which would then fail against a dead callback);
     it should hit the launch timeout."""
     bus = _bus(tmp_path, lazy_eligible=["a"], lazy_launch_timeout_s=0.05)
     _install(bus.db, "a")
-    monkeypatch.setattr(bus, "is_agent_ws_connected", lambda aid: False)
 
     def _fake(installed):
         # Registers pid=0 but leaves NO live process → not reachable.
@@ -391,7 +402,7 @@ async def test_agent_type_does_not_relaunch_reachable_lazy_agent(tmp_path, monke
     bus.db.register_agent(agent_id="a", agent_type="reviewer", callback_url="ws", pid=0)
     # Type routing finds nothing healthy, but the agent IS reachable over WS.
     monkeypatch.setattr(bus.db, "get_healthy_agent_for_type", lambda t: None)
-    monkeypatch.setattr(bus, "is_agent_ws_connected", lambda aid: True)
+    bus._agent_connections["a"] = (object(), "a")
 
     launched: list[str] = []
 
@@ -464,7 +475,10 @@ async def test_agent_type_relaunches_stale_self_registration(tmp_path, monkeypat
 
     bus = _bus(tmp_path, lazy_eligible=["a"])
     _install(bus.db, "a", agent_type="reviewer")
-    stale = {"id": "a", "agent_type": "reviewer", "pid": 4242, "status": "healthy", "callback_url": "ws"}
+    stale = {
+        "id": "a", "agent_type": "reviewer", "pid": 4242, "status": "healthy",
+        "callback_url": "ws", "type_routable": 1,
+    }
     monkeypatch.setattr(bus.db, "get_healthy_agent_for_type", lambda t: stale)
     monkeypatch.setattr(bus.db, "get_registration", lambda aid: stale if aid == "a" else None)
     monkeypatch.setattr(srv, "_pid_alive", lambda pid: False)          # pid 4242 is dead

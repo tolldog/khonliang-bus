@@ -191,10 +191,11 @@ They can still claim an ID while its owner is offline, read the arguments of
 requests addressed directly to it, and supply replies. Pub/sub topics are
 shared; do not publish private content to them.
 
-Update bus-lib before the bus, then monitor `ws_unauthenticated_register` for
-agents that still need credentials. Switch to `--ws-auth enforce` or
-`KHONLIANG_BUS_WS_AUTH=enforce` to reject all unauthenticated registrants.
-Embedded deployments use the `ws_auth` setting.
+Update bus-lib in every agent's virtual environment, restart the agents, then
+update the bus. Agents can survive a bus restart and keep running the old
+bus-lib until they are restarted. Monitor `ws_unauthenticated_register` for
+agents that still need credentials, then switch to `--ws-auth enforce` or
+`KHONLIANG_BUS_WS_AUTH=enforce`. Embedded deployments use the `ws_auth` setting.
 
 ## Artifacts
 

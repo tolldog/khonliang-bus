@@ -805,16 +805,12 @@ class BusServer:
             # copy, or another instance got there first). WS-register payloads
             # may legitimately carry ``pid=0`` (see ``handle_agent_ws`` default),
             # so the PID-mismatch check alone isn't sufficient — also short-circuit
-            # on an active WebSocket, which always means a live peer is talking to
-            # the bus right now. Stop tracking our dead Popen and don't disturb
-            # the replacement.
+            # on an authenticated WebSocket. A warn-mode socket cannot prove
+            # that the owner has returned, regardless of the PID it declared.
             reg = self.db.get_registration(agent_id)
-            ws_active = self.is_agent_ws_connected(agent_id)
-            different_pid = (
-                reg is not None
-                and reg.get("pid")
-                and int(reg["pid"]) != crashed_pid
-            )
+            ws_active = self._has_authenticated_agent_ws(agent_id)
+            registered_pid = self._trusted_registration_pid(reg)
+            different_pid = registered_pid > 0 and registered_pid != crashed_pid
             if ws_active or different_pid:
                 with self._processes_lock:
                     if self._processes.get(agent_id) is proc:
@@ -823,7 +819,7 @@ class BusServer:
                 logger.info(
                     "Supervisor: %s exited (code=%s, pid=%s) but a replacement is present (ws=%s, reg_pid=%s); not disturbing",
                     agent_id, exit_code, crashed_pid, ws_active,
-                    (reg or {}).get("pid"),
+                    registered_pid,
                 )
                 alive.append(agent_id)
                 continue
@@ -866,10 +862,9 @@ class BusServer:
                 # silently undo a recovery. Re-fetch the registration here rather
                 # than trusting the earlier ``reg`` snapshot.
                 reg_now = self.db.get_registration(agent_id)
-                replacement_up = self.is_agent_ws_connected(agent_id) or (
-                    reg_now is not None
-                    and reg_now.get("pid")
-                    and int(reg_now["pid"]) != crashed_pid
+                registered_pid = self._trusted_registration_pid(reg_now)
+                replacement_up = self._has_authenticated_agent_ws(agent_id) or (
+                    registered_pid > 0 and registered_pid != crashed_pid
                 )
                 with self._processes_lock:
                     if self._processes.get(agent_id) is proc:
@@ -902,10 +897,9 @@ class BusServer:
             # threadpool thread. If so, abort — don't deregister it or spawn a
             # duplicate; stop tracking our dead Popen and treat as alive.
             reg_now = self.db.get_registration(agent_id)
-            if self.is_agent_ws_connected(agent_id) or (
-                reg_now is not None
-                and reg_now.get("pid")
-                and int(reg_now["pid"]) != crashed_pid
+            registered_pid = self._trusted_registration_pid(reg_now)
+            if self._has_authenticated_agent_ws(agent_id) or (
+                registered_pid > 0 and registered_pid != crashed_pid
             ):
                 with self._processes_lock:
                     if self._processes.get(agent_id) is proc:
@@ -1418,18 +1412,18 @@ class BusServer:
         pid-derived liveness alone is insufficient: a lazy agent registers over
         WebSocket with pid=0 (``handle_agent_ws`` default), which
         _derive_live_status never marks 'dead'. For the pid-less case reachability
-        is an active WS connection OR a live bus-spawned process backing the row.
-        Registration is REQUIRED — a spawned-but-unregistered process can't yet
-        serve, so this gates the launch poll (don't dispatch before register).
+        is an authenticated WS connection OR a live bus-spawned process backing
+        a trusted registration. This gates the launch poll: a spawned process
+        or legacy socket alone cannot serve as the installed agent.
         """
-        if reg is None:
+        if reg is None or not reg["type_routable"]:
             return False
         if self._derive_live_status(reg) in ("dead", "disconnected"):
             return False
         pid = reg.get("pid")
         if pid and int(pid) > 0:
             return True  # real live local pid
-        return self.is_agent_ws_connected(agent_id) or self._lazy_process_alive(agent_id)
+        return self._has_authenticated_agent_ws(agent_id) or self._lazy_process_alive(agent_id)
 
     async def _lazy_launch(self, agent_id: str) -> dict:
         """Launch a dead lazy-eligible agent and wait for it to register.
@@ -3183,7 +3177,7 @@ class BusServer:
                         agent_id=agent_id,
                         agent_type=registered_type,
                         callback_url=f"ws://connected",  # WebSocket — no callback URL needed
-                        pid=data.get("pid", 0),
+                        pid=data.get("pid", 0) if authenticated else 0,
                         version=data.get("version", ""),
                         skills=data.get("skills", []),
                         collaborations=data.get("collaborations", []),
@@ -3191,7 +3185,8 @@ class BusServer:
                         launch_info=data.get("launch_info"),
                         type_routable=authenticated,
                     )
-                    self._drop_autostart_failure(agent_id)
+                    if authenticated:
+                        self._drop_autostart_failure(agent_id)
                     # Persist welcome to the survives-deregister catalog so
                     # cold-start LLMs + bus_welcome super-skill see it even
                     # after the agent process exits.
@@ -3339,9 +3334,12 @@ class BusServer:
                 logger.info("Agent %s disconnected (%d pending requests cancelled; %s)", agent_id, len(to_cancel), action)
                 await self._publish_event("bus.registry_changed", {"agent_id": agent_id, "action": action})
 
+    @staticmethod
+    def _trusted_registration_pid(reg: dict | None) -> int:
+        return int(reg["pid"]) if reg is not None and reg["type_routable"] else 0
+
     def _registered_pid_alive(self, agent_id: str) -> bool:
-        reg = self.db.get_registration(agent_id)
-        pid = int((reg or {}).get("pid") or 0)
+        pid = self._trusted_registration_pid(self.db.get_registration(agent_id))
         return pid > 0 and _pid_alive(pid)
 
     async def send_request_to_agent_ws(
@@ -3410,6 +3408,9 @@ class BusServer:
 
     def is_agent_ws_connected(self, agent_id: str) -> bool:
         return agent_id in self._agent_connections
+
+    def _has_authenticated_agent_ws(self, agent_id: str) -> bool:
+        return self._agent_connections.get(agent_id, (None, None))[1] is not None
 
     # -- gap reporting --
 

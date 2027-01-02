@@ -69,7 +69,7 @@ def test_ws_drop_keeps_live_agent_and_next_boot_adopts_it(tmp_path, procs):
     survivor = procs("--id", "a1")
     app = create_app(db_path=str(tmp_path / "bus.db"))
     with TestClient(app) as client:
-        with client.websocket_connect("/v1/agent") as ws:
+        with client.websocket_connect("/v1/agent", headers=agent_auth(client, "a1")) as ws:
             ws.send_json({"type": "register", "id": "a1", "pid": survivor.pid, "skills": []})
             ws.receive_json()
         reg = {s["id"]: s for s in client.get("/v1/services").json()}["a1"]
@@ -93,7 +93,7 @@ def test_request_to_disconnected_agent_fails_fast_and_keeps_row(tmp_path, procs)
     downgrading its row (no HTTP retries against the ws:// placeholder)."""
     survivor = procs("--id", "a1")
     client = TestClient(create_app(db_path=str(tmp_path / "bus.db")))
-    with client.websocket_connect("/v1/agent") as ws:
+    with client.websocket_connect("/v1/agent", headers=agent_auth(client, "a1")) as ws:
         ws.send_json({"type": "register", "id": "a1", "pid": survivor.pid, "skills": []})
         ws.receive_json()
     t0 = time.monotonic()
@@ -107,7 +107,7 @@ def test_request_to_disconnected_agent_fails_fast_and_keeps_row(tmp_path, procs)
 def test_explicit_deregister_removes_row_even_with_live_pid(tmp_path, procs):
     p = procs()
     client = TestClient(create_app(db_path=str(tmp_path / "bus.db")))
-    with client.websocket_connect("/v1/agent") as ws:
+    with client.websocket_connect("/v1/agent", headers=agent_auth(client, "a1")) as ws:
         ws.send_json({"type": "register", "id": "a1", "pid": p.pid, "skills": []})
         ws.receive_json()
         ws.send_json({"type": "deregister"})
