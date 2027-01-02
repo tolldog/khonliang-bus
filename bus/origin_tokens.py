@@ -152,6 +152,10 @@ class OriginTokens:
             except OSError:
                 logger.warning("Cannot remove bus agent origin credential %s", _agent_file(agent_id))
 
+    def has_agent(self, agent_id: str) -> bool:
+        with self._lock:
+            return agent_id in self._agent_digests
+
     def identify(self, authorization: str | None) -> tuple[str, str | None]:
         match = _BEARER.fullmatch(authorization) if authorization else None
         if match is None:

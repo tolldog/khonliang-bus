@@ -12,14 +12,14 @@ from fastapi.testclient import TestClient
 
 from bus.mcp_adapter import BusMCPAdapter
 from bus.server import create_app
-from tests.conftest import TEST_BUS_TOKEN
+from tests.conftest import AgentTestClient, TEST_BUS_TOKEN
 
 
 @pytest.fixture
 def bus_client(tmp_path):
     """A running bus with test agents registered, accessed via TestClient."""
     app = create_app(db_path=str(tmp_path / "test-bus.db"))
-    client = TestClient(app)
+    client = AgentTestClient(app)
 
     # Register two agents with skills
     client.post("/v1/register", json={
@@ -737,7 +737,7 @@ def test_bus_restart_agent(adapter):
 def _token_bus_adapter(tmp_path, bus_token: str | None) -> BusMCPAdapter:
     app = create_app(db_path=str(tmp_path / "token-bus.db"), bus_token=TEST_BUS_TOKEN,
                      control_token="test-mcp-control")
-    client = TestClient(app)
+    client = AgentTestClient(app)
     client.post("/v1/install", headers={"Authorization": f"Bearer {TEST_BUS_TOKEN}"}, json={
         "id": "installed-for-mcp",
         "agent_type": "test",

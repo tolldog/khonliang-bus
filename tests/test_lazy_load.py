@@ -518,7 +518,7 @@ async def test_unauthenticated_register_does_not_lift_stop_suppression(
 ):
     """bug_khonliang-bus_7fea2171: stop → register → deregister (HTTP or WS)
     must NOT let the next skill call cold-start the operator-stopped agent."""
-    from fastapi.testclient import TestClient
+    from tests.conftest import AgentTestClient
 
     import bus.server as server_mod
 
@@ -530,7 +530,7 @@ async def test_unauthenticated_register_does_not_lift_stop_suppression(
             created.append(self)
 
     monkeypatch.setattr(server_mod, "BusServer", _CapturingBus)
-    client = TestClient(server_mod.create_app(
+    client = AgentTestClient(server_mod.create_app(
         db_path=str(tmp_path / "bus.db"),
         config={"bus_url": "http://localhost:9999", "lazy_eligible": ["a"]},
     ))

@@ -14,7 +14,7 @@ from bus.db import BusDB
 from bus.mcp_adapter import BusMCPAdapter
 from bus.origin_tokens import CLIENT_ORIGINS, CLIENT_VERIFIERS, OriginTokens, _provision
 from bus.server import BusServer, _pid_argv, create_app
-from tests.conftest import BUS_AUTH, TEST_BUS_TOKEN, register_test_agent
+from tests.conftest import BUS_AUTH, TEST_BUS_TOKEN
 
 
 def _bearer(token):
@@ -52,7 +52,8 @@ def origin_bus(tmp_path, monkeypatch):
             return httpx.Response(200, json={"result": kwargs["json"]})
         return await original_post(self, url, **kwargs)
 
-    async def ws_request(self, *, agent_id, timeout, **payload):
+    async def ws_request(self, *, agent_id, timeout, trace_step, **payload):
+        self.db.mark_trace_delivery(payload["trace_id"], trace_step, agent_id)
         reply = await self._http.post("http://agent.test/ws-test", json=payload, timeout=timeout)
         return reply.json()
 
@@ -61,7 +62,7 @@ def origin_bus(tmp_path, monkeypatch):
     monkeypatch.setattr(BusServer, "send_request_to_agent_ws", ws_request)
     with TestClient(app) as client:
         for agent_id in ("worker", "other", "sink"):
-            register_test_agent(client, agent_id=agent_id, callback="http://agent.test")
+            db.register_agent(agent_id, "test", "http://agent.test", 0, "")
         yield client, db, directory
 
 
@@ -91,7 +92,7 @@ def test_startup_creates_and_reloads_principal_tokens(origin_bus):
 
     reloaded = create_app(db.db_path, config={"origin_token_dir": directory})
     with TestClient(reloaded) as second:
-        register_test_agent(second, agent_id="sink", callback="http://agent.test")
+        db.register_agent("sink", "test", "http://agent.test", 0, "")
         reply = _request(second, headers=_bearer(snapshot[agents / "agent-worker.token"]))
         assert reply["result"]["origin"] == "agent"
     assert {path: path.read_text().strip() for path in files} == snapshot
@@ -129,15 +130,16 @@ def test_completed_parent_requires_its_handling_agent_and_cannot_upgrade(origin_
     assert _request(client, headers=agent, parent_trace_id=parent)["result"]["origin"] == "gateway"
 
 
-def test_last_parent_hop_is_the_only_eligible_hop(origin_bus):
+def test_any_authenticated_parent_hop_is_eligible(origin_bus):
     client, db, directory = origin_bus
     worker = _bearer((directory / "agents" / "agent-worker.token").read_text().strip())
     other = _bearer((directory / "agents" / "agent-other.token").read_text().strip())
     db.record_trace_step("chain", 1, agent_id="worker", origin="unknown")
-    db.finish_trace_step("chain", 1, "ok", 1)
+    db.mark_trace_delivery("chain", 1, "worker")
     db.record_trace_step("chain", 2, agent_id="other", origin="mcp")
-    db.finish_trace_step("chain", 2, "ok", 1)
-    assert _request(client, headers=worker, parent_trace_id="chain")["result"]["origin"] == "agent"
+    db.mark_trace_delivery("chain", 2, "other")
+    db.record_trace_step("chain", 3, agent_id="worker", origin="gateway")
+    assert _request(client, headers=worker, parent_trace_id="chain")["result"]["origin"] == "unknown"
     assert _request(client, headers=other, parent_trace_id="chain")["result"]["origin"] == "mcp"
 
 
@@ -173,16 +175,14 @@ def test_in_flight_mcp_origin_survives_nested_agent_request_and_id_collision(ori
     assert (child["result"]["origin"], child["result"]["principal"]) == ("mcp", "worker")
 
 
-def test_unfinished_and_legacy_parent_can_lower_trust(origin_bus):
+def test_planned_and_legacy_steps_do_not_affect_credential_origin(origin_bus):
     client, db, directory = origin_bus
     worker = _bearer((directory / "agents" / "agent-worker.token").read_text().strip())
     db.record_trace_step("abandoned", 1, agent_id="worker", origin="mcp")
     db.record_trace_step("legacy", 1, agent_id="worker")
-    assert _request(client, headers=worker, parent_trace_id="abandoned")["result"]["origin"] == "mcp"
-    assert _request(client, headers=worker, parent_trace_id="legacy")["result"]["origin"] == "unknown"
-
-
-def test_http_callback_trace_cannot_parent_a_trusted_request(origin_bus, monkeypatch):
+    assert _request(client, headers=worker, parent_trace_id="abandoned")["result"]["origin"] == "agent"
+    assert _request(client, headers=worker, parent_trace_id="legacy")["result"]["origin"] == "agent"
+def test_http_callback_downgrades_origin_but_cannot_prove_parent_delivery(origin_bus, monkeypatch):
     client, db, directory = origin_bus
     monkeypatch.setattr(BusServer, "is_agent_ws_connected", lambda self, agent_id: agent_id != "worker")
     operator = _bearer((directory / "clients" / "operator.token").read_text().strip())
@@ -192,7 +192,7 @@ def test_http_callback_trace_cannot_parent_a_trusted_request(origin_bus, monkeyp
     row, = db.get_trace(parent["trace_id"])
     assert row["origin"] == "unknown"
     child = _request(client, headers=worker, parent_trace_id=parent["trace_id"])
-    assert (child["result"]["origin"], child["result"]["principal"]) == ("unknown", "worker")
+    assert (child["result"]["origin"], child["result"]["principal"]) == ("agent", "worker")
 
 
 @pytest.mark.parametrize("remove_file", [False, True])
@@ -395,6 +395,7 @@ def test_trace_migration_after_rollback_merges_without_overwriting(tmp_path):
     path = tmp_path / "rollback.db"
     db = BusDB(str(path))
     db.record_trace_step("collision", 1, agent_id="worker", origin="mcp", principal="mcp")
+    db.mark_trace_delivery("collision", 1, "worker")
     with sqlite3.connect(path) as old:
         old.execute(_LEGACY_TRACES)
         old.executemany(
@@ -404,6 +405,7 @@ def test_trace_migration_after_rollback_merges_without_overwriting(tmp_path):
     db = BusDB(str(path))
     assert db.get_trace("collision")[0]["agent_id"] == "worker"
     assert db.parent_trace_origin("collision", "worker") == "mcp"
-    assert db.parent_trace_origin("during-rollback", "worker") == "unknown"
+    assert db.get_trace("during-rollback")[0]["agent_id"] == "worker"
+    assert db.parent_trace_origin("during-rollback", "worker") is None
     with db.conn() as conn:
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'traces'").fetchone() is None

@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 
 import pytest
-from fastapi.testclient import TestClient
+from tests.conftest import AgentTestClient
 
 from bus.db import BusDB
 from bus.server import BusServer, create_app
@@ -114,7 +114,7 @@ def test_rest_services_probe_query(tmp_path):
     # End-to-end via the route: an HTTP-registered agent (no WS) is 'healthy'
     # without probing but 'unreachable' with ?probe=true.
     app = create_app(db_path=str(tmp_path / "bus.db"))
-    client = TestClient(app)
+    client = AgentTestClient(app)
     client.post("/v1/register", json={
         "id": "a1", "callback": "http://localhost:9001", "pid": os.getpid(),
         "version": "0.1.0",

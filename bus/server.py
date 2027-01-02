@@ -322,6 +322,9 @@ class BusServer:
         self.db = db
         self.config = config or {}
         self.origin_tokens = OriginTokens(self.config.get("origin_token_dir", DEFAULT_ORIGIN_TOKEN_DIR))
+        self.ws_auth = self.config.get("ws_auth", "warn")
+        if self.ws_auth not in ("warn", "enforce"):
+            raise ValueError("ws_auth must be 'warn' or 'enforce'")
         self._install_lock = threading.Lock()
         self._processes: dict[str, subprocess.Popen] = {}  # agent_id → process
         # FastAPI runs sync ``def`` lifecycle handlers (install/start/stop/
@@ -368,9 +371,9 @@ class BusServer:
         self._supervisor_task: asyncio.Task | None = None
         self._http = httpx.AsyncClient(timeout=30.0)
         self._subscribers: dict[str, list[WebSocket]] = {}  # topic → websockets
-        self._agent_connections: dict[str, WebSocket] = {}  # agent_id → WebSocket
-        self._pending_responses: dict[str, asyncio.Future] = {}  # correlation_id → Future
-        self._pending_agent: dict[str, str] = {}  # correlation_id → agent_id
+        self._agent_connections: dict[str, tuple[WebSocket, str | None]] = {}
+        self._pending_responses: dict[str, tuple[WebSocket, asyncio.Future]] = {}
+        self._pending_deliveries: dict[tuple[str, str], asyncio.Event] = {}
         self._async_request_tasks: set[asyncio.Task] = set()
         async_limit = int(self.config.get("async_request_concurrency", 8))
         self._async_request_semaphore = asyncio.Semaphore(max(1, async_limit))
@@ -1624,9 +1627,10 @@ class BusServer:
                 "id": req.id,
                 "error": f"'{req.id}' is a reserved agent id (the bus's own catalog)",
             }
+        agent_type = self._resolve_agent_type(req.id)
         self.db.register_agent(
             agent_id=req.id,
-            agent_type=req.id.rsplit("-", 1)[0] if "-" in req.id else req.id,
+            agent_type=agent_type,
             callback_url=req.callback,
             pid=req.pid,
             version=req.version,
@@ -1655,7 +1659,6 @@ class BusServer:
         # Deliver model-scoped learnings on the HTTP register path too, so
         # HTTP-registered agents aren't silently starved (fr_khonliang-bus_ffd4cf00).
         resp: dict[str, Any] = {"id": req.id, "status": "registered"}
-        agent_type = self._resolve_agent_type(req.id)  # install-first (id != type safe)
         learnings = self.db.get_learnings(agent_type, req.models or {})
         if learnings:
             resp["learnings"] = learnings
@@ -1717,6 +1720,11 @@ class BusServer:
         trace_id = req.trace_id or f"t-{uuid.uuid4().hex}"
         origin, principal = self.origin_tokens.identify(authorization)
         if origin == "agent" and principal is not None and req.parent_trace_id:
+            # An agent may issue a child request as soon as it receives the frame,
+            # while the transport's send is still completing.
+            sending = self._pending_deliveries.get((req.parent_trace_id, principal))
+            if sending is not None:
+                await sending.wait()
             inherited = self.db.parent_trace_origin(req.parent_trace_id, principal)
             if inherited is not None and inherited not in TRUSTED_ORIGINS:
                 origin = inherited
@@ -1928,6 +1936,7 @@ class BusServer:
                 timeout=req.timeout,
                 origin=origin,
                 principal=principal,
+                trace_step=1,
             )
             duration_ms = int((time.monotonic() - t0) * 1000)
             if "error" in result:
@@ -2210,18 +2219,15 @@ class BusServer:
         return {"status": "nacked", "redelivery_from": prev_id + 1}
 
     async def subscribe_ws(self, ws: WebSocket, topic: str, subscriber_id: str) -> None:
-        """WebSocket subscription handler. Caller must accept() first."""
+        """Deliver a shared topic to an authenticated subscriber."""
         if topic not in self._subscribers:
             self._subscribers[topic] = []
         self._subscribers[topic].append(ws)
 
-        # Send unacknowledged messages first
-        last_acked = self.db.get_last_acked(subscriber_id, topic)
-        backlog = self.db.get_messages(topic, after_id=last_acked)
-        for msg in backlog:
-            await ws.send_json(msg)
-
         try:
+            last_acked = self.db.get_last_acked(subscriber_id, topic)
+            for msg in self.db.get_messages(topic, after_id=last_acked):
+                await ws.send_json(msg)
             while True:
                 data = await ws.receive_text()
                 # Client can send ack/nack over the WebSocket too
@@ -3090,6 +3096,7 @@ class BusServer:
     async def handle_agent_ws(self, ws: WebSocket) -> None:
         """Handle a persistent agent WebSocket connection.
 
+        Send the per-agent bearer credential in the upgrade's Authorization header.
         Protocol (all JSON over one WebSocket):
 
         Agent → Bus:
@@ -3109,29 +3116,42 @@ class BusServer:
           {"type": "request", "operation": "...", "args": {...}, "correlation_id": "...", "trace_id": "...", "session_id": null, "response_mode": "raw"}
           {"type": "ping"}
         """
+        authorization = ws.headers.get("authorization")
+        origin, principal = self.origin_tokens.identify(authorization)
         await ws.accept()
         agent_id: str | None = None
-        registered_type: str | None = None  # this socket's agent_type, set on register
+        registered_type: str | None = None
         explicit_deregister = False
+
+        async def reject_registration(error: str) -> None:
+            await ws.send_json({"type": "register_error", "error": error})
+            await ws.close(code=1008)
 
         try:
             while True:
                 data = await ws.receive_json()
                 msg_type = data.get("type", "")
 
-                if msg_type == "register":
-                    agent_id = data["id"]
-                    if agent_id in RESERVED_AGENT_IDS:
-                        # Reserved for the bus's own catalog — reject and close
-                        # rather than let a real agent shadow it.
-                        await ws.send_json({
-                            "type": "register_error",
-                            "error": f"'{agent_id}' is a reserved agent id (the bus's own catalog)",
-                        })
-                        agent_id = None
-                        await ws.close()
+                if msg_type == "register" and agent_id is None:
+                    claimed_id = data.get("id")
+                    authenticated = (origin, principal) == ("agent", claimed_id)
+                    if not authenticated:
+                        logger.warning("ws_unauthenticated_register agent_id=%r mode=%s", claimed_id, self.ws_auth)
+                    if not isinstance(claimed_id, str) or not claimed_id:
+                        await reject_registration("agent id required")
                         return
-                    self._agent_connections[agent_id] = ws
+                    if claimed_id in RESERVED_AGENT_IDS:
+                        await reject_registration(f"'{claimed_id}' is a reserved agent id (the bus's own catalog)")
+                        return
+                    if not authenticated and (authorization is not None or self.ws_auth == "enforce"):
+                        await reject_registration("matching agent credential required")
+                        return
+                    current = self._agent_connections.get(claimed_id)
+                    if current is not None and (principal is None or current[1] != principal):
+                        await reject_registration("agent already has a live connection")
+                        return
+                    agent_id = claimed_id
+                    registered_type = self._resolve_agent_type(agent_id, data.get("agent_type"))
                     # Store registration in DB.
                     # launch_spec / launch_info: optional handshake extension
                     # contributed by khonliang-bus-lib PR #24
@@ -3140,7 +3160,7 @@ class BusServer:
                     # get_agent_provenance can report unknown match status.
                     self.db.register_agent(
                         agent_id=agent_id,
-                        agent_type=data.get("agent_type", agent_id.rsplit("-", 1)[0] if "-" in agent_id else agent_id),
+                        agent_type=registered_type,
                         callback_url=f"ws://connected",  # WebSocket — no callback URL needed
                         pid=data.get("pid", 0),
                         version=data.get("version", ""),
@@ -3177,14 +3197,26 @@ class BusServer:
                     # don't send ``models`` get nothing (they can't consume
                     # learnings until the bus-lib Phase 2 anyway).
                     ack: dict[str, Any] = {"type": "registered", "id": agent_id}
-                    # Trusted for installed agents (spoof-proof); declared for ad-hoc.
-                    registered_type = self._resolve_agent_type(agent_id, data.get("agent_type"))
                     learnings = self.db.get_learnings(registered_type, data.get("models") or {})
                     if learnings:
                         ack["learnings"] = learnings
+                    self._agent_connections[agent_id] = (ws, principal)
                     await ws.send_json(ack)
+                    if current is not None:
+                        try:
+                            await current[0].close(code=1000)
+                        except (RuntimeError, WebSocketDisconnect):
+                            pass  # the replaced connection already closed
                     logger.info("Agent %s connected via WebSocket (%d skills)", agent_id, len(data.get("skills", [])))
                     await self._publish_event("bus.registry_changed", {"agent_id": agent_id, "action": "registered"})
+
+                elif agent_id is None or self._agent_connections.get(agent_id) != (ws, principal):
+                    await ws.close(code=1008)
+                    return
+
+                elif msg_type == "register":
+                    await reject_registration("connection already registered")
+                    return
 
                 elif msg_type == "save_learning":
                     # Bind to THIS socket's resolved agent_type (install-anchored
@@ -3211,19 +3243,13 @@ class BusServer:
                         self.db.heartbeat(agent_id)
                     await ws.send_json({"type": "pong"})
 
-                elif msg_type == "response":
+                elif msg_type in ("response", "error"):
                     cid = data.get("correlation_id", "")
-                    future = self._pending_responses.pop(cid, None)
-                    self._pending_agent.pop(cid, None)
-                    if future and not future.done():
-                        future.set_result(data)
-
-                elif msg_type == "error":
-                    cid = data.get("correlation_id", "")
-                    future = self._pending_responses.pop(cid, None)
-                    self._pending_agent.pop(cid, None)
-                    if future and not future.done():
-                        future.set_result(data)
+                    pending = self._pending_responses.get(cid)
+                    if pending and pending[0] is ws:
+                        self._pending_responses.pop(cid)
+                        if not pending[1].done():
+                            pending[1].set_result(data)
 
                 elif msg_type == "publish":
                     topic = data.get("topic", "")
@@ -3266,24 +3292,17 @@ class BusServer:
         except Exception as e:
             logger.warning("Agent WebSocket error for %s: %s", agent_id, e)
         finally:
-            # A newer socket may have re-registered this id (an agent
-            # reconnecting, or a second copy). Only the CURRENT connection owns
-            # the registration and the pending requests; a superseded socket
-            # closing must not deregister or cancel the live one's work.
-            if agent_id and self._agent_connections.get(agent_id) is not ws:
-                logger.info("Agent %s: superseded WebSocket closed; registration kept", agent_id)
-            elif agent_id:
+            # Pending work belongs to the receiving socket, not a reconnect.
+            to_cancel = [
+                cid for cid, (connection, _) in self._pending_responses.items()
+                if connection is ws
+            ]
+            for cid in to_cancel:
+                _, fut = self._pending_responses.pop(cid)
+                if not fut.done():
+                    fut.set_result({"error": f"agent {agent_id} disconnected"})
+            if agent_id and self._agent_connections.get(agent_id) == (ws, principal):
                 self._agent_connections.pop(agent_id, None)
-                # Cancel only pending requests belonging to this agent
-                to_cancel = [
-                    cid for cid, aid in self._pending_agent.items()
-                    if aid == agent_id
-                ]
-                for cid in to_cancel:
-                    self._pending_agent.pop(cid, None)
-                    fut = self._pending_responses.pop(cid, None)
-                    if fut and not fut.done():
-                        fut.set_result({"error": f"agent {agent_id} disconnected"})
                 # Keep the row (as 'disconnected', so routing skips it) while
                 # the agent's process is alive: the socket also drops when the
                 # BUS shuts down, and deleting the row then made the next boot's
@@ -3317,43 +3336,53 @@ class BusServer:
         *,
         origin: str = "unknown",
         principal: str | None = None,
+        trace_step: int | None = None,
     ) -> dict:
         """Send a request to an agent over its WebSocket connection."""
-        ws = self._agent_connections.get(agent_id)
-        if not ws:
+        connection = self._agent_connections.get(agent_id)
+        if connection is None:
             return {"error": f"agent {agent_id} not connected via WebSocket"}
+        ws, recipient = connection
+        if recipient is None and origin in TRUSTED_ORIGINS:
+            origin = "unknown"
+            if trace_step is not None:
+                self.db.set_trace_step_origin(trace_id, trace_step, origin)
 
-        # Create a Future for the response
-        future: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._pending_responses[correlation_id] = future
-        self._pending_agent[correlation_id] = agent_id
+        delivery_key = None
+        if recipient is not None and trace_step is not None:
+            delivery_key = trace_id, recipient
+            self._pending_deliveries[delivery_key] = asyncio.Event()
+        future = asyncio.get_running_loop().create_future()
+        self._pending_responses[correlation_id] = (ws, future)
 
-        # Send the request
         try:
-            await ws.send_json({
-                "type": "request",
-                "operation": operation,
-                "args": args,
-                "correlation_id": correlation_id,
-                "trace_id": trace_id,
-                "session_id": session_id,
-                "origin": origin,
-                "principal": principal,
-                "response_mode": response_mode,
-            })
-        except Exception:
-            self._pending_responses.pop(correlation_id, None)
-            self._pending_agent.pop(correlation_id, None)
-            return {"error": f"agent {agent_id} disconnected during send"}
+            try:
+                await ws.send_json({
+                    "type": "request",
+                    "operation": operation,
+                    "args": args,
+                    "correlation_id": correlation_id,
+                    "trace_id": trace_id,
+                    "session_id": session_id,
+                    "origin": origin,
+                    "principal": principal,
+                    "response_mode": response_mode,
+                })
+            except (RuntimeError, WebSocketDisconnect, OSError):
+                return {"error": f"agent {agent_id} disconnected during send"}
+            else:
+                if trace_step is not None and recipient is not None:
+                    self.db.mark_trace_delivery(trace_id, trace_step, recipient)
+            finally:
+                if delivery_key is not None:
+                    self._pending_deliveries.pop(delivery_key).set()
 
-        # Wait for response with timeout
-        try:
-            result = await asyncio.wait_for(future, timeout=timeout)
-            return result
-        except asyncio.TimeoutError:
+            try:
+                return await asyncio.wait_for(future, timeout=timeout)
+            except asyncio.TimeoutError:
+                return {"error": "timeout", "correlation_id": correlation_id}
+        finally:
             self._pending_responses.pop(correlation_id, None)
-            self._pending_agent.pop(correlation_id, None)
-            return {"error": "timeout", "correlation_id": correlation_id}
 
     def is_agent_ws_connected(self, agent_id: str) -> bool:
         return agent_id in self._agent_connections
@@ -3695,6 +3724,17 @@ def create_app(
                 await bus.shutdown()
 
     app = FastAPI(title="khonliang-bus", version="0.2.0", lifespan=lifespan)
+    app.state.bus = bus
+
+    def require_agent_identity(agent_id: str, request: Request) -> None:
+        if bus.origin_tokens.identify(request.headers.get("authorization")) != ("agent", agent_id):
+            raise HTTPException(status_code=401, detail="matching agent credential required")
+
+    def require_subscriber_identity(subscriber_id: str, request: Request) -> None:
+        # Long-poll also serves ad-hoc listeners, but must not let them move
+        # another agent's cursor through the HTTP wait/ack/nack routes.
+        if bus.origin_tokens.has_agent(subscriber_id):
+            require_agent_identity(subscriber_id, request)
 
     async def _dispatch_log_operation(
         agent: str, operation: str, args: dict, timeout: float
@@ -3808,15 +3848,22 @@ def create_app(
     # -- agent registration --
 
     @app.post("/v1/register")
-    async def register(req: RegisterRequest):
+    async def register(req: RegisterRequest, request: Request):
+        require_agent_identity(req.id, request)
+        if bus.is_agent_ws_connected(req.id):
+            raise HTTPException(status_code=409, detail="agent already has a live WebSocket connection")
         return await bus.register_agent(req)
 
     @app.post("/v1/deregister")
-    async def deregister(req: HeartbeatRequest):  # same shape: just { id }
+    async def deregister(req: HeartbeatRequest, request: Request):
+        require_agent_identity(req.id, request)
+        if bus.is_agent_ws_connected(req.id):
+            raise HTTPException(status_code=409, detail="deregister on the agent WebSocket")
         return await bus.deregister_agent(req.id)
 
     @app.post("/v1/heartbeat")
-    def heartbeat(req: HeartbeatRequest):
+    def heartbeat(req: HeartbeatRequest, request: Request):
+        require_agent_identity(req.id, request)
         return bus.heartbeat(req)
 
     @app.get("/v1/services")
@@ -4348,15 +4395,18 @@ def create_app(
         return result
 
     @app.post("/v1/ack")
-    def ack(req: AckRequest):
+    def ack(req: AckRequest, request: Request):
+        require_subscriber_identity(req.subscriber_id, request)
         return bus.ack(req)
 
     @app.post("/v1/nack")
-    def nack(req: NackRequest):
+    def nack(req: NackRequest, request: Request):
+        require_subscriber_identity(req.subscriber_id, request)
         return bus.nack(req)
 
     @app.post("/v1/wait")
-    async def wait_for_event(req: WaitRequest):
+    async def wait_for_event(req: WaitRequest, request: Request):
+        require_subscriber_identity(req.subscriber_id, request)
         return await bus.wait_for_event(req)
 
     @app.websocket("/v1/agent")
@@ -4365,14 +4415,24 @@ def create_app(
 
     @app.websocket("/v1/subscribe")
     async def subscribe(ws: WebSocket):
+        origin, principal = bus.origin_tokens.identify(ws.headers.get("authorization"))
         await ws.accept()
-        data = await ws.receive_text()
-        params = json.loads(data)
-        await bus.subscribe_ws(
-            ws,
-            topic=params["topic"],
-            subscriber_id=params["subscriber_id"],
-        )
+        if origin != "agent" or principal is None:
+            await ws.close(code=1008)
+            return
+        try:
+            params = await ws.receive_json()
+        except (WebSocketDisconnect, json.JSONDecodeError):
+            return
+        if (
+            not isinstance(params, dict)
+            or params.get("subscriber_id") != principal
+            or not isinstance(params.get("topic"), str)
+            or not params["topic"]
+        ):
+            await ws.close(code=1008)
+            return
+        await bus.subscribe_ws(ws, topic=params["topic"], subscriber_id=principal)
 
     # -- sessions --
 
@@ -4639,9 +4699,8 @@ def create_app(
             })
         return _unwrap_log_result(result)
 
-    # Trust model: these routes are unauthenticated like most bus HTTP routes
-    # (register / feedback); only the agent lifecycle routes require the bus
-    # token. The network boundary is the trust boundary for the rest. Bus-wide
+    # Trust model: these routes are unauthenticated like feedback. The
+    # network boundary is the trust boundary for these surfaces. Bus-wide
     # auth is a separate cross-cutting concern. The WS save_learning path DOES bind identity because
     # that's an in-fleet agent-vs-agent boundary (one agent must not spoof
     # another's learnings); the HTTP path is the operator's local control surface.

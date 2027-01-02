@@ -113,14 +113,18 @@ def test_explicit_deregister_removes_row_even_with_live_pid(tmp_path, procs):
 
 
 def test_superseded_socket_close_keeps_newer_registration(tmp_path):
-    """An old copy's socket closing must not deregister the copy that took over."""
-    client = TestClient(create_app(db_path=str(tmp_path / "bus.db")))
-    with client.websocket_connect("/v1/agent") as new:
-        with client.websocket_connect("/v1/agent") as old:
+    """An authenticated reconnect remains live after the old socket closes."""
+    from tests.conftest import agent_auth
+
+    app = create_app(db_path=str(tmp_path / "bus.db"), config={"ws_auth": "enforce"})
+    client = TestClient(app)
+    headers = agent_auth(client, "a1")
+    with client.websocket_connect("/v1/agent", headers=headers) as new:
+        with client.websocket_connect("/v1/agent", headers=headers) as old:
             old.send_json({"type": "register", "id": "a1", "skills": []})
-            old.receive_json()
+            assert old.receive_json()["type"] == "registered"
             new.send_json({"type": "register", "id": "a1", "skills": []})
-            new.receive_json()
+            assert new.receive_json()["type"] == "registered"
         services = client.get("/v1/services").json()
         assert [s["id"] for s in services] == ["a1"]
         assert services[0]["status"] == "healthy"

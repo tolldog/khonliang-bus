@@ -245,6 +245,12 @@ def main():
         help="Origin token directory (env: KHONLIANG_BUS_ORIGIN_TOKEN_DIR).",
     )
     parser.add_argument(
+        "--ws-auth",
+        choices=("warn", "enforce"),
+        default=os.environ.get("KHONLIANG_BUS_WS_AUTH", "warn"),
+        help="Agent WebSocket authentication mode (env: KHONLIANG_BUS_WS_AUTH; default: warn).",
+    )
+    parser.add_argument(
         "--uds",
         default=None,
         help=f"Unix domain socket path (default: {DEFAULT_SOCK_PATH}).",
@@ -366,6 +372,7 @@ def main():
         config={
             "bus_url": bus_url,
             "origin_token_dir": args.origin_token_dir,
+            "ws_auth": args.ws_auth,
             "provenance_disclose_full": args.provenance_disclose_full,
             # L0 fleet logging (empty string disables → agents spawn to DEVNULL).
             "agent_log_dir": log_dir or None,

@@ -203,6 +203,7 @@ CREATE TABLE IF NOT EXISTS trace_steps (
     error        TEXT,
     origin       TEXT,
     principal    TEXT,
+    delivered_to TEXT,              -- authenticated agent principal
     PRIMARY KEY (trace_id, step)
 );
 
@@ -288,6 +289,8 @@ class BusDB:
                 c.execute("ALTER TABLE trace_steps ADD COLUMN origin TEXT")
             if "principal" not in columns:
                 c.execute("ALTER TABLE trace_steps ADD COLUMN principal TEXT")
+            if "delivered_to" not in columns:
+                c.execute("ALTER TABLE trace_steps ADD COLUMN delivered_to TEXT")
             if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'traces'").fetchone():
                 # A rollback can recreate the legacy table while leaving
                 # migrated traces intact. The forward table wins collisions.
@@ -925,14 +928,21 @@ class BusDB:
                 )
         return trace_id
 
-    def parent_trace_origin(self, trace_id: str, agent_id: str) -> str | None:
+    def parent_trace_origin(self, trace_id: str, principal: str) -> str | None:
         with self.conn() as c:
             row = c.execute(
-                "SELECT agent_id, COALESCE(origin, 'unknown') AS origin "
-                "FROM trace_steps WHERE trace_id = ? ORDER BY step DESC LIMIT 1",
-                (trace_id,),
+                "SELECT COALESCE(origin, 'unknown') AS origin FROM trace_steps "
+                "WHERE trace_id = ? AND delivered_to = ? ORDER BY step DESC LIMIT 1",
+                (trace_id, principal),
             ).fetchone()
-        return row["origin"] if row and row["agent_id"] == agent_id else None
+        return row["origin"] if row else None
+
+    def mark_trace_delivery(self, trace_id: str, step: int, principal: str) -> None:
+        with self.conn() as c:
+            c.execute(
+                "UPDATE trace_steps SET delivered_to = ? WHERE trace_id = ? AND step = ?",
+                (principal, trace_id, step),
+            )
 
     def set_trace_step_origin(self, trace_id: str, step: int, origin: str) -> None:
         with self.conn() as c:
