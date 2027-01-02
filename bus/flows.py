@@ -172,7 +172,7 @@ class FlowEngine:
         Tries: exact ID match first, then type-based lookup.
         """
         reg = self.db.get_registration(agent_ref)
-        if reg and reg["status"] == "healthy":
+        if reg and reg["status"] == "healthy" and reg["type_routable"]:
             return reg
         return self.db.get_healthy_agent_for_type(agent_ref)
 

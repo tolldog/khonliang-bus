@@ -183,13 +183,18 @@ registration or subscriber ID; subscription topics are shared. The bus injects
 on both initial connection and reconnect. HTTP registration, heartbeat, and
 deregistration also require the matching agent token.
 
-Keep `--ws-auth warn` during rollout (the default). Legacy connections without
-a credential can still register, but cannot replace a live connection or
-receive trusted-origin delivery. Monitor `ws_unauthenticated_register` for
-agents that still need credentials, then set `--ws-auth enforce` or
-`KHONLIANG_BUS_WS_AUTH=enforce`. Embedded deployments use the `ws_auth`
-configuration setting. Warn mode does not prevent an unauthenticated
-registration for an unused ID.
+Keep `--ws-auth warn` during rollout (the default). A connection without a
+credential cannot displace a live socket or a healthy HTTP registration, and
+an authenticated owner can reclaim its ID. Legacy sockets are excluded from
+type routing and collaborations and never receive trusted-origin delivery.
+They can still claim an ID while its owner is offline, read the arguments of
+requests addressed directly to it, and supply replies. Pub/sub topics are
+shared; do not publish private content to them.
+
+Update bus-lib before the bus, then monitor `ws_unauthenticated_register` for
+agents that still need credentials. Switch to `--ws-auth enforce` or
+`KHONLIANG_BUS_WS_AUTH=enforce` to reject all unauthenticated registrants.
+Embedded deployments use the `ws_auth` setting.
 
 ## Artifacts
 

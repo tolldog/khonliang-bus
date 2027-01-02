@@ -13,10 +13,12 @@ import sys
 import time
 
 import pytest
+from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
 from bus.db import BusDB
 from bus.server import BusServer, _pid_alive, create_app
+from tests.conftest import agent_auth
 
 SLEEPER = [sys.executable, "-c", "import time; time.sleep(60)"]
 
@@ -114,8 +116,6 @@ def test_explicit_deregister_removes_row_even_with_live_pid(tmp_path, procs):
 
 def test_superseded_socket_close_keeps_newer_registration(tmp_path):
     """An authenticated reconnect remains live after the old socket closes."""
-    from tests.conftest import agent_auth
-
     app = create_app(db_path=str(tmp_path / "bus.db"), config={"ws_auth": "enforce"})
     client = TestClient(app)
     headers = agent_auth(client, "a1")
@@ -130,6 +130,34 @@ def test_superseded_socket_close_keeps_newer_registration(tmp_path):
         assert services[0]["status"] == "healthy"
         new.send_json({"type": "heartbeat"})
         assert new.receive_json()["type"] == "pong"
+
+
+def test_owner_can_reconnect_after_legacy_registration_during_bus_restart(tmp_path, procs):
+    survivor = procs("--id", "a1")
+    db = BusDB(str(tmp_path / "bus.db"))
+    _install(db, "a1")
+    config = {"lazy_eligible": ["a1"]}
+    own_register = {"type": "register", "id": "a1", "pid": survivor.pid, "version": "1.0"}
+
+    with TestClient(create_app(db.db_path, config=config)) as before:
+        headers = agent_auth(before, "a1")
+        with before.websocket_connect("/v1/agent", headers=headers) as owner:
+            owner.send_json(own_register)
+            assert owner.receive_json()["type"] == "registered"
+    assert db.get_registration("a1")["status"] == "disconnected"
+
+    with TestClient(create_app(db.db_path, config=config)) as after:
+        with after.websocket_connect("/v1/agent") as legacy:
+            legacy.send_json({"type": "register", "id": "a1", "version": "0.1"})
+            assert legacy.receive_json()["type"] == "registered"
+            with after.websocket_connect("/v1/agent", headers=headers) as owner:
+                owner.send_json(own_register)
+                assert owner.receive_json()["type"] == "registered"
+                with pytest.raises(WebSocketDisconnect):
+                    legacy.receive_json()
+                owner.send_json({"type": "heartbeat"})
+                assert owner.receive_json()["type"] == "pong"
+                assert db.get_registration("a1")["version"] == "1.0"
 
 
 def test_restart_stops_adopted_agent_before_spawning(tmp_path, procs):

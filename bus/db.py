@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS registrations (
     launch_info     TEXT,                              -- JSON: {started_at, commit_sha, branch, dirty}
     registered_at   TEXT NOT NULL DEFAULT (datetime('now')),
     last_heartbeat  TEXT NOT NULL DEFAULT (datetime('now')),
-    status          TEXT NOT NULL DEFAULT 'healthy'
+    status          TEXT NOT NULL DEFAULT 'healthy',
+    type_routable   INTEGER NOT NULL DEFAULT 1
 );
 
 -- Persistent: per-agent welcome blobs, survive deregister + bus restart.
@@ -283,7 +284,7 @@ class BusDB:
                 c.execute("ALTER TABLE traces RENAME TO trace_steps")
             c.executescript(SCHEMA)
             c.execute("BEGIN IMMEDIATE")
-            self._migrate_registrations_launch_columns(c)
+            self._migrate_registration_columns(c)
             columns = {row[1] for row in c.execute("PRAGMA table_info(trace_steps)")}
             if "origin" not in columns:
                 c.execute("ALTER TABLE trace_steps ADD COLUMN origin TEXT")
@@ -305,17 +306,17 @@ class BusDB:
                 c.execute("DROP TABLE traces")
 
     @staticmethod
-    def _migrate_registrations_launch_columns(c: sqlite3.Connection) -> None:
-        """Add ``launch_spec`` / ``launch_info`` to ``registrations`` for
-        databases created before fr_khonliang-bus_aa096048. SQLite's
-        ``ADD COLUMN`` is forward-compatible (existing rows get NULL);
-        we guard with a column-presence check so re-runs are a no-op.
-        """
+    def _migrate_registration_columns(c: sqlite3.Connection) -> None:
+        """Extend runtime registrations without discarding older rows."""
         existing = {row[1] for row in c.execute("PRAGMA table_info(registrations)").fetchall()}
         if "launch_spec" not in existing:
             c.execute("ALTER TABLE registrations ADD COLUMN launch_spec TEXT")
         if "launch_info" not in existing:
             c.execute("ALTER TABLE registrations ADD COLUMN launch_info TEXT")
+        if "type_routable" not in existing:
+            c.execute("ALTER TABLE registrations ADD COLUMN type_routable INTEGER NOT NULL DEFAULT 1")
+            # Old WebSocket rows have no proof of authentication.
+            c.execute("UPDATE registrations SET type_routable = 0 WHERE callback_url LIKE 'ws://%'")
 
     @contextmanager
     def conn(self):
@@ -495,6 +496,8 @@ class BusDB:
         collaborations: list[dict] | None = None,
         launch_spec: dict | None = None,
         launch_info: dict | None = None,
+        *,
+        type_routable: bool = True,
     ) -> None:
         """Persist a runtime registration row.
 
@@ -509,12 +512,13 @@ class BusDB:
         with self.conn() as c:
             c.execute(
                 "INSERT OR REPLACE INTO registrations "
-                "(id, agent_type, callback_url, pid, version, launch_spec, launch_info) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(id, agent_type, callback_url, pid, version, launch_spec, launch_info, type_routable) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     agent_id, agent_type, callback_url, pid, version,
                     json.dumps(launch_spec) if launch_spec is not None else None,
                     json.dumps(launch_info) if launch_info is not None else None,
+                    type_routable,
                 ),
             )
             # Rebuild skills for this agent
@@ -532,7 +536,9 @@ class BusDB:
                 )
             # Rebuild flows declared by this agent
             c.execute("DELETE FROM flows WHERE declared_by = ?", (agent_id,))
-            for collab in (collaborations or []):
+            if not type_routable:
+                return
+            for collab in collaborations or ():
                 c.execute(
                     "INSERT INTO flows (name, declared_by, description, requires, steps) VALUES (?, ?, ?, ?, ?)",
                     (
@@ -603,7 +609,8 @@ class BusDB:
         """Find a healthy registered agent of the given type."""
         with self.conn() as c:
             r = c.execute(
-                "SELECT * FROM registrations WHERE agent_type = ? AND status = 'healthy' ORDER BY last_heartbeat DESC LIMIT 1",
+                "SELECT * FROM registrations WHERE agent_type = ? AND status = 'healthy' AND type_routable = 1 "
+                "ORDER BY last_heartbeat DESC LIMIT 1",
                 (agent_type,),
             ).fetchone()
             return _row_to_dict(r) if r else None
@@ -622,12 +629,19 @@ class BusDB:
 
     def get_flows(self) -> list[dict[str, Any]]:
         with self.conn() as c:
-            rows = c.execute("SELECT * FROM flows").fetchall()
+            rows = c.execute(
+                "SELECT flows.* FROM flows JOIN registrations ON registrations.id = flows.declared_by "
+                "WHERE registrations.type_routable = 1",
+            ).fetchall()
             return [_row_to_dict(r) for r in rows]
 
     def get_flow(self, name: str) -> dict[str, Any] | None:
         with self.conn() as c:
-            r = c.execute("SELECT * FROM flows WHERE name = ?", (name,)).fetchone()
+            r = c.execute(
+                "SELECT flows.* FROM flows JOIN registrations ON registrations.id = flows.declared_by "
+                "WHERE flows.name = ? AND registrations.type_routable = 1",
+                (name,),
+            ).fetchone()
             return _row_to_dict(r) if r else None
 
     # -- messages (pub/sub) --

@@ -117,10 +117,10 @@ def test_completed_parent_requires_its_handling_agent_and_cannot_upgrade(origin_
 
     inherited = _request(client, headers=agent, parent_trace_id=parent)["result"]
     assert (inherited["origin"], inherited["principal"]) == ("gateway", "worker")
-    assert _request(client, headers=other, parent_trace_id=parent)["result"]["origin"] == "agent"
-    assert _request(client, headers=agent, parent_trace_id="not-a-trace")["result"]["origin"] == "agent"
-
+    assert _request(client, headers=other, parent_trace_id=parent)["result"]["origin"] == "unknown"
+    assert _request(client, headers=agent, parent_trace_id="not-a-trace")["result"]["origin"] == "unknown"
     trusted_parent = _request(client, agent_id="worker", headers=agent)["trace_id"]
+    assert _request(client, headers=agent, parent_trace_id=trusted_parent)["result"]["origin"] == "agent"
     forged = _request(client, parent_trace_id=trusted_parent, origin="agent", principal="worker")
     assert forged["result"]["origin"] == "unknown"
     assert _request(client, headers=gateway, parent_trace_id=trusted_parent)["result"]["origin"] == "gateway"
@@ -175,13 +175,13 @@ def test_in_flight_mcp_origin_survives_nested_agent_request_and_id_collision(ori
     assert (child["result"]["origin"], child["result"]["principal"]) == ("mcp", "worker")
 
 
-def test_planned_and_legacy_steps_do_not_affect_credential_origin(origin_bus):
+def test_planned_and_legacy_steps_do_not_prove_parent_delivery(origin_bus):
     client, db, directory = origin_bus
     worker = _bearer((directory / "agents" / "agent-worker.token").read_text().strip())
     db.record_trace_step("abandoned", 1, agent_id="worker", origin="mcp")
     db.record_trace_step("legacy", 1, agent_id="worker")
-    assert _request(client, headers=worker, parent_trace_id="abandoned")["result"]["origin"] == "agent"
-    assert _request(client, headers=worker, parent_trace_id="legacy")["result"]["origin"] == "agent"
+    assert _request(client, headers=worker, parent_trace_id="abandoned")["result"]["origin"] == "unknown"
+    assert _request(client, headers=worker, parent_trace_id="legacy")["result"]["origin"] == "unknown"
 def test_http_callback_downgrades_origin_but_cannot_prove_parent_delivery(origin_bus, monkeypatch):
     client, db, directory = origin_bus
     monkeypatch.setattr(BusServer, "is_agent_ws_connected", lambda self, agent_id: agent_id != "worker")
@@ -192,7 +192,7 @@ def test_http_callback_downgrades_origin_but_cannot_prove_parent_delivery(origin
     row, = db.get_trace(parent["trace_id"])
     assert row["origin"] == "unknown"
     child = _request(client, headers=worker, parent_trace_id=parent["trace_id"])
-    assert (child["result"]["origin"], child["result"]["principal"]) == ("agent", "worker")
+    assert (child["result"]["origin"], child["result"]["principal"]) == ("unknown", "worker")
 
 
 @pytest.mark.parametrize("remove_file", [False, True])

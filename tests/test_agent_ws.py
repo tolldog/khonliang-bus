@@ -47,6 +47,66 @@ def test_warn_registration_cannot_replace_an_authenticated_connection(client):
         assert current.receive_json()["type"] == "pong"
 
 
+@pytest.mark.parametrize("owner_transport", ["ws", "http"])
+def test_authenticated_owner_reclaims_legacy_registration(tmp_path, owner_transport):
+    app = create_app(str(tmp_path / "test.db"))
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        own = agent_auth(client, "target")
+        with client.websocket_connect("/v1/agent") as legacy:
+            legacy.send_json({"type": "register", "id": "target", "skills": [{"name": "legacy"}]})
+            assert legacy.receive_json()["type"] == "registered"
+            pending = pool.submit(client.post, "/v1/request", json={
+                "agent_id": "target", "operation": "echo", "timeout": 3,
+            })
+            assert legacy.receive_json()["operation"] == "echo"
+            if owner_transport == "ws":
+                with client.websocket_connect("/v1/agent", headers=own) as owner:
+                    owner.send_json({"type": "register", "id": "target", "skills": [{"name": "owner"}]})
+                    assert owner.receive_json()["type"] == "registered"
+                    with pytest.raises(WebSocketDisconnect):
+                        legacy.receive_json()
+                    owner.send_json({"type": "heartbeat"})
+                    assert owner.receive_json()["type"] == "pong"
+                    assert client.get("/v1/services").json()[0]["skills"] == ["owner"]
+            else:
+                result = client.post("/v1/register", headers=own, json={
+                    "id": "target", "callback": "http://agent.test", "pid": 0,
+                    "skills": [{"name": "owner"}],
+                })
+                assert result.json()["status"] == "registered"
+                with pytest.raises(WebSocketDisconnect):
+                    legacy.receive_json()
+        assert pending.result(timeout=1).json()["error"] == "agent target disconnected"
+        if owner_transport == "http":
+            assert client.get("/v1/services").json()[0]["skills"] == ["owner"]
+            with client.websocket_connect("/v1/agent") as rejected:
+                rejected.send_json({"type": "register", "id": "target"})
+                assert "healthy HTTP registration" in rejected.receive_json()["error"]
+            assert client.get("/v1/services").json()[0]["skills"] == ["owner"]
+
+
+def test_warn_socket_is_not_type_routable_or_a_collaborator(tmp_path):
+    app = create_app(str(tmp_path / "test.db"))
+    with TestClient(app) as client:
+        client.post("/v1/register", headers=agent_auth(client, "manager"), json={
+            "id": "manager", "callback": "http://agent.test", "pid": 0,
+            "collaborations": [{"name": "workflow", "requires": ["worker"]}],
+        }).raise_for_status()
+        with client.websocket_connect("/v1/agent") as legacy:
+            legacy.send_json({
+                "type": "register", "id": "legacy-worker", "agent_type": "worker",
+                "collaborations": [{"name": "legacy_workflow"}],
+            })
+            assert legacy.receive_json()["type"] == "registered"
+            result = client.post("/v1/request", json={
+                "agent_type": "worker", "operation": "echo", "timeout": 0.2,
+            }).json()
+            assert result["error"] == "no healthy agent found for worker"
+            flows = client.get("/v1/flows").json()
+            assert flows["available"] == []
+            assert [flow["name"] for flow in flows["unavailable"]] == ["workflow"]
+
+
 def test_warn_delivers_without_trust_or_parent_proof(tmp_path, caplog):
     app = create_app(str(tmp_path / "test.db"))
     with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
@@ -86,8 +146,9 @@ def test_real_inflight_delivery_can_lower_only_its_recipient_origin(tmp_path):
             assert outer["operation"] == "outer"
             for headers, trace, expected in (
                 (worker, outer["trace_id"], "unknown"),
-                (other, outer["trace_id"], "agent"),
-                (worker, "missing", "agent"),
+                (other, outer["trace_id"], "unknown"),
+                (worker, "missing", "unknown"),
+                (worker, "", "unknown"),
                 (worker, None, "agent"),
             ):
                 child = pool.submit(client.post, "/v1/request", headers=headers, json={

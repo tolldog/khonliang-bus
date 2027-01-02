@@ -1627,6 +1627,9 @@ class BusServer:
                 "id": req.id,
                 "error": f"'{req.id}' is a reserved agent id (the bus's own catalog)",
             }
+        current = self._agent_connections.get(req.id)
+        if current is not None and current[1] is not None:
+            raise HTTPException(status_code=409, detail="agent already has a live WebSocket connection")
         agent_type = self._resolve_agent_type(req.id)
         self.db.register_agent(
             agent_id=req.id,
@@ -1653,6 +1656,11 @@ class BusServer:
                     "Welcome rejected during HTTP register for %s: %s",
                     req.id, e,
                 )
+        if current is not None:
+            # Remove ownership before close can yield. Old-socket cleanup should
+            # cancel its requests, not change the replacement's registration.
+            self._agent_connections.pop(req.id)
+            await self._close_replaced_agent_ws(current[0])
         logger.info("Registered agent %s at %s (pid=%d, %d skills)", req.id, req.callback, req.pid, len(req.skills))
         # Notify subscribers of registry change
         await self._publish_event("bus.registry_changed", {"agent_id": req.id, "action": "registered"})
@@ -1719,15 +1727,15 @@ class BusServer:
     async def handle_request(self, req: RequestMessage, authorization: str | None = None) -> dict:
         trace_id = req.trace_id or f"t-{uuid.uuid4().hex}"
         origin, principal = self.origin_tokens.identify(authorization)
-        if origin == "agent" and principal is not None and req.parent_trace_id:
+        if origin == "agent" and principal is not None and req.parent_trace_id is not None:
             # An agent may issue a child request as soon as it receives the frame,
             # while the transport's send is still completing.
             sending = self._pending_deliveries.get((req.parent_trace_id, principal))
             if sending is not None:
                 await sending.wait()
             inherited = self.db.parent_trace_origin(req.parent_trace_id, principal)
-            if inherited is not None and inherited not in TRUSTED_ORIGINS:
-                origin = inherited
+            if inherited not in TRUSTED_ORIGINS:
+                origin = inherited or "unknown"
         identity = (origin, principal)
 
         if req.response_mode not in VALID_RESPONSE_MODES:
@@ -1937,6 +1945,7 @@ class BusServer:
                 origin=origin,
                 principal=principal,
                 trace_step=1,
+                require_authenticated=not req.agent_id,
             )
             duration_ms = int((time.monotonic() - t0) * 1000)
             if "error" in result:
@@ -3016,7 +3025,7 @@ class BusServer:
         flow includes its validation status and any unmet requirements.
         """
         flows = self.db.get_flows()
-        regs = self.db.get_registrations()
+        regs = [reg for reg in self.db.get_registrations() if reg["type_routable"]]
         available = []
         unavailable = []
 
@@ -3093,6 +3102,13 @@ class BusServer:
 
     # -- agent WebSocket connections --
 
+    @staticmethod
+    async def _close_replaced_agent_ws(ws: WebSocket) -> None:
+        try:
+            await ws.close(code=1000)
+        except (RuntimeError, WebSocketDisconnect, OSError):
+            pass  # the replaced connection already closed
+
     async def handle_agent_ws(self, ws: WebSocket) -> None:
         """Handle a persistent agent WebSocket connection.
 
@@ -3147,9 +3163,14 @@ class BusServer:
                         await reject_registration("matching agent credential required")
                         return
                     current = self._agent_connections.get(claimed_id)
-                    if current is not None and (principal is None or current[1] != principal):
+                    if current is not None and not (authenticated and current[1] in (None, principal)):
                         await reject_registration("agent already has a live connection")
                         return
+                    if not authenticated:
+                        reg = self.db.get_registration(claimed_id)
+                        if reg and reg["status"] == "healthy" and reg["callback_url"].startswith(("http://", "https://")):
+                            await reject_registration("agent already has a healthy HTTP registration")
+                            return
                     agent_id = claimed_id
                     registered_type = self._resolve_agent_type(agent_id, data.get("agent_type"))
                     # Store registration in DB.
@@ -3168,6 +3189,7 @@ class BusServer:
                         collaborations=data.get("collaborations", []),
                         launch_spec=data.get("launch_spec"),
                         launch_info=data.get("launch_info"),
+                        type_routable=authenticated,
                     )
                     self._drop_autostart_failure(agent_id)
                     # Persist welcome to the survives-deregister catalog so
@@ -3201,12 +3223,11 @@ class BusServer:
                     if learnings:
                         ack["learnings"] = learnings
                     self._agent_connections[agent_id] = (ws, principal)
-                    await ws.send_json(ack)
-                    if current is not None:
-                        try:
-                            await current[0].close(code=1000)
-                        except (RuntimeError, WebSocketDisconnect):
-                            pass  # the replaced connection already closed
+                    try:
+                        await ws.send_json(ack)
+                    finally:
+                        if current is not None:
+                            await self._close_replaced_agent_ws(current[0])
                     logger.info("Agent %s connected via WebSocket (%d skills)", agent_id, len(data.get("skills", [])))
                     await self._publish_event("bus.registry_changed", {"agent_id": agent_id, "action": "registered"})
 
@@ -3337,12 +3358,15 @@ class BusServer:
         origin: str = "unknown",
         principal: str | None = None,
         trace_step: int | None = None,
+        require_authenticated: bool = False,
     ) -> dict:
         """Send a request to an agent over its WebSocket connection."""
         connection = self._agent_connections.get(agent_id)
         if connection is None:
             return {"error": f"agent {agent_id} not connected via WebSocket"}
         ws, recipient = connection
+        if require_authenticated and recipient is None:
+            return {"error": f"no authenticated WebSocket connection for {agent_id}"}
         if recipient is None and origin in TRUSTED_ORIGINS:
             origin = "unknown"
             if trace_step is not None:
@@ -3850,8 +3874,6 @@ def create_app(
     @app.post("/v1/register")
     async def register(req: RegisterRequest, request: Request):
         require_agent_identity(req.id, request)
-        if bus.is_agent_ws_connected(req.id):
-            raise HTTPException(status_code=409, detail="agent already has a live WebSocket connection")
         return await bus.register_agent(req)
 
     @app.post("/v1/deregister")
