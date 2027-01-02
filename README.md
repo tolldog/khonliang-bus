@@ -174,6 +174,29 @@ Afterward verify deploy install/restart on a designated test agent.
 The token is a bearer secret sent in clear over plain HTTP. Keep remote TCP
 access on a private, encrypted network.
 
+### Agent connection authentication
+
+Agents send their own bearer token in the `Authorization` header when
+connecting to `/v1/agent` or `/v1/subscribe`. The token must match the
+registration or subscriber ID; subscription topics are shared. The bus injects
+`KHONLIANG_BUS_ORIGIN_TOKEN` into the agents it starts, and bus-lib forwards it
+on both initial connection and reconnect. HTTP registration, heartbeat, and
+deregistration also require the matching agent token.
+
+Keep `--ws-auth warn` during rollout (the default). A connection without a
+credential cannot displace a live socket or a healthy HTTP registration, and
+an authenticated owner can reclaim its ID. Legacy sockets are excluded from
+type routing and collaborations and never receive trusted-origin delivery.
+They can still claim an ID while its owner is offline, read the arguments of
+requests addressed directly to it, and supply replies. Pub/sub topics are
+shared; do not publish private content to them.
+
+Update bus-lib in every agent's virtual environment, restart the agents, then
+update the bus. Agents can survive a bus restart and keep running the old
+bus-lib until they are restarted. Monitor `ws_unauthenticated_register` for
+agents that still need credentials, then switch to `--ws-auth enforce` or
+`KHONLIANG_BUS_WS_AUTH=enforce`. Embedded deployments use the `ws_auth` setting.
+
 ## Artifacts
 
 Artifacts are the context firewall for large outputs. Agents should store raw

@@ -10,9 +10,12 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from fastapi import WebSocketDisconnect
+from fastapi.testclient import TestClient
 
 from bus.db import BusDB
-from bus.server import BusServer
+from bus.server import BusServer, create_app
+from tests.conftest import agent_auth
 
 
 class _FakePopen:
@@ -105,6 +108,41 @@ def test_supervise_once_restarts_dead_process(tmp_path, monkeypatch):
     assert "a1" in bus._processes
     assert bus._processes["a1"] is not fake
     assert bus._supervisor_restart_counts["a1"] == 1
+
+
+def test_supervisor_restarts_owner_despite_warn_mode_registration(tmp_path, monkeypatch):
+    app = create_app(str(tmp_path / "test-bus.db"), config={"ws_auth": "warn"})
+    bus = app.state.bus
+    _install(bus.db, "a1")
+    spawned = _patch_fake_start_process(monkeypatch, bus)
+    monkeypatch.setattr(bus, "start_supervisor", lambda: None)  # drive one sweep explicitly
+    monkeypatch.setattr(
+        "bus.server._pid_alive",
+        lambda pid: any(proc.pid == pid and proc.poll() is None for proc in bus._processes.values()),
+    )
+
+    with TestClient(app) as client:
+        original = bus._processes["a1"]
+        headers = agent_auth(client, "a1")
+        with client.websocket_connect("/v1/agent", headers=headers) as owner:
+            owner.send_json({"type": "register", "id": "a1", "pid": original.pid})
+            assert owner.receive_json()["type"] == "registered"
+            original.die()
+
+        with client.websocket_connect("/v1/agent") as legacy:
+            legacy.send_json({"type": "register", "id": "a1", "pid": original.pid + 1})
+            assert legacy.receive_json()["type"] == "registered"
+            assert bus.supervise_once()["restarted"] == ["a1"]
+            assert spawned == ["a1", "a1"]
+
+            with client.websocket_connect("/v1/agent", headers=headers) as owner:
+                owner.send_json({"type": "register", "id": "a1", "pid": bus._processes["a1"].pid})
+                assert owner.receive_json()["type"] == "registered"
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    legacy.receive_json()
+                assert closed.value.code == 1000
+                owner.send_json({"type": "heartbeat"})
+                assert owner.receive_json()["type"] == "pong"
 
 
 def test_supervise_once_skips_uninstalled_agent(tmp_path):
@@ -212,7 +250,7 @@ def test_supervise_once_skips_when_active_ws_connection_with_zero_pid(tmp_path, 
         version="0.1.0",
         skills=[{"name": "do_thing", "description": "", "parameters": {}}],
     )
-    bus._agent_connections["a1"] = object()  # active WS sentinel
+    bus._agent_connections["a1"] = (object(), "a1")  # authenticated WS sentinel
 
     result = bus.supervise_once()
 
@@ -603,7 +641,7 @@ def test_restart_revalidates_before_wiping_replacement(tmp_path, monkeypatch):
         ws_calls["n"] += 1
         return ws_calls["n"] >= 2  # False at the guard, True at the restart revalidation
 
-    monkeypatch.setattr(bus, "is_agent_ws_connected", _staged_ws)
+    monkeypatch.setattr(bus, "_has_authenticated_agent_ws", _staged_ws)
 
     result = bus.supervise_once()
 
@@ -760,7 +798,7 @@ def test_give_up_revalidates_before_wiping_replacement(tmp_path, monkeypatch):
     """A replacement that becomes live in the window BETWEEN the ws/pid guard and
     the give-up's destructive deregister must abort the give-up — not delete the
     replacement or mark it autostart_failed. Simulated via a staged
-    is_agent_ws_connected: not connected at the guard, connected at the
+    authenticated socket: not connected at the guard, connected at the
     revalidation."""
     db = BusDB(str(tmp_path / "test-bus.db"))
     _install(db, "a1")
@@ -778,7 +816,7 @@ def test_give_up_revalidates_before_wiping_replacement(tmp_path, monkeypatch):
         ws_calls["n"] += 1
         return ws_calls["n"] >= 2  # False at the guard, True at the revalidation
 
-    monkeypatch.setattr(bus, "is_agent_ws_connected", _staged_ws)
+    monkeypatch.setattr(bus, "_has_authenticated_agent_ws", _staged_ws)
 
     result = bus.supervise_once()
 

@@ -8,16 +8,14 @@ Phase 2 (bus-lib BaseAgent inject/save + live learning_update push) is separate.
 from __future__ import annotations
 
 import pytest
-from fastapi.testclient import TestClient
-
 from bus.db import BusDB
 from bus.server import BusServer, create_app
-from tests.conftest import BUS_AUTH, TEST_BUS_TOKEN
+from tests.conftest import AgentTestClient, BUS_AUTH, TEST_BUS_TOKEN
 
 
 @pytest.fixture
 def client(tmp_path):
-    return TestClient(
+    return AgentTestClient(
         create_app(db_path=str(tmp_path / "test.db"), bus_token=TEST_BUS_TOKEN),
         headers=BUS_AUTH,
     )

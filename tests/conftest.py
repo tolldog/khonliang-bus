@@ -15,6 +15,30 @@ TEST_BUS_TOKEN = secrets.token_urlsafe(16)
 BUS_AUTH = {"Authorization": f"Bearer {TEST_BUS_TOKEN}"}
 
 
+def agent_auth(client: TestClient, agent_id: str) -> dict[str, str]:
+    credentials = client.app.state.bus.origin_tokens
+    credentials.agent_directory.mkdir(parents=True, exist_ok=True)
+    token = credentials.agent_token(agent_id)
+    assert token
+    return {"Authorization": f"Bearer {token}"}
+
+
+class AgentTestClient(TestClient):
+    """Existing registry tests exercise successful, authenticated HTTP agent calls."""
+
+    def __init__(self, app, *, headers=None, **kwargs):
+        super().__init__(app, **kwargs)
+        self.http_headers = headers
+
+    def request(self, method, url, **kwargs):
+        if kwargs.get("headers") is None:
+            if method.upper() == "POST" and url in ("/v1/register", "/v1/heartbeat", "/v1/deregister"):
+                kwargs["headers"] = agent_auth(self, kwargs["json"]["id"])
+            elif self.http_headers is not None:
+                kwargs["headers"] = self.http_headers
+        return super().request(method, url, **kwargs)
+
+
 @pytest.fixture(autouse=True)
 def _isolated_origin_directory(tmp_path, monkeypatch):
     monkeypatch.setattr("bus.server.DEFAULT_ORIGIN_TOKEN_DIR", tmp_path / "origin-tokens")
@@ -34,7 +58,7 @@ def bus(db):
 @pytest.fixture
 def client(tmp_path):
     app = create_app(db_path=str(tmp_path / "test-bus.db"), bus_token=TEST_BUS_TOKEN)
-    return TestClient(app, headers=BUS_AUTH)
+    return AgentTestClient(app, headers=BUS_AUTH)
 
 
 def install_test_agent(client: TestClient, agent_id: str = "test-agent") -> dict:
@@ -57,7 +81,7 @@ def register_test_agent(
     collaborations: list[dict] | None = None,
 ) -> dict:
     """Helper: register a test agent with skills."""
-    return client.post("/v1/register", json={
+    return client.post("/v1/register", headers=agent_auth(client, agent_id), json={
         "id": agent_id,
         "callback": callback,
         "pid": 12345,

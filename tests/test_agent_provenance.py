@@ -21,7 +21,7 @@ import sqlite3
 import pytest
 
 from bus.db import BusDB
-from tests.conftest import BUS_AUTH, TEST_BUS_TOKEN
+from tests.conftest import AgentTestClient, BUS_AUTH, TEST_BUS_TOKEN
 
 
 # ---------------------------------------------------------------------------
@@ -319,13 +319,12 @@ def test_http_register_persists_launch_fields(tmp_path):
     behavior is covered by ``test_rest_endpoint_redacts_by_default``.
     """
     from bus.server import create_app
-    from fastapi.testclient import TestClient
 
     app = create_app(
         db_path=str(tmp_path / "http-reg.db"),
         config={"provenance_disclose_full": True},
     )
-    c = TestClient(app)
+    c = AgentTestClient(app)
 
     spec = {
         "executable": "/opt/x/.venv/bin/python",
@@ -444,11 +443,10 @@ def test_rest_endpoint_redacts_by_default(tmp_path):
     for a control-plane route on an unauthenticated public listener.
     """
     from bus.server import create_app
-    from fastapi.testclient import TestClient
 
     # No provenance_disclose_full in config → defaults to redacted.
     app = create_app(db_path=str(tmp_path / "default.db"), bus_token=TEST_BUS_TOKEN)
-    c = TestClient(app, headers=BUS_AUTH)
+    c = AgentTestClient(app, headers=BUS_AUTH)
     _register_canonical_via_http(c)
 
     body = c.get("/v1/agent/x-primary/provenance").json()
@@ -467,14 +465,13 @@ def test_rest_endpoint_discloses_full_when_opted_in(tmp_path):
     on the HTTP route — typical config for a local-trusted host.
     """
     from bus.server import create_app
-    from fastapi.testclient import TestClient
 
     app = create_app(
         db_path=str(tmp_path / "disclose.db"),
         config={"provenance_disclose_full": True},
         bus_token=TEST_BUS_TOKEN,
     )
-    c = TestClient(app, headers=BUS_AUTH)
+    c = AgentTestClient(app, headers=BUS_AUTH)
     _register_canonical_via_http(c)
 
     body = c.get("/v1/agent/x-primary/provenance").json()
@@ -491,11 +488,10 @@ def test_rest_endpoint_unknown_agent_safe_either_way(tmp_path):
     both flag positions — no host data to redact in the first place.
     """
     from bus.server import create_app
-    from fastapi.testclient import TestClient
 
     for cfg in ({}, {"provenance_disclose_full": True}):
         app = create_app(db_path=str(tmp_path / f"unk-{bool(cfg)}.db"), config=cfg)
-        c = TestClient(app)
+        c = AgentTestClient(app)
         body = c.get("/v1/agent/ghost/provenance").json()
         assert body["registration_type"] == "none"
         assert body["canonical_install"] is None
@@ -601,10 +597,9 @@ def test_rest_none_path_redacts_canonical_install(tmp_path):
     leak the canonical install paths when the agent isn't running.
     """
     from bus.server import create_app
-    from fastapi.testclient import TestClient
 
     app = create_app(db_path=str(tmp_path / "none-redact.db"), bus_token=TEST_BUS_TOKEN)
-    c = TestClient(app, headers=BUS_AUTH)
+    c = AgentTestClient(app, headers=BUS_AUTH)
     c.post("/v1/install", json={
         "agent_type": "x", "id": "x-primary",
         "command": "/opt/x/python", "args": ["-m", "x"],
