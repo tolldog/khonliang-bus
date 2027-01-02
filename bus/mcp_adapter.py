@@ -112,7 +112,7 @@ MCP_TOOL_NAME_PREFIX: str = _mcp_tool_prefix(DEFAULT_MCP_SERVER_KEY)
 # Discovery moved to the dependency-free bus.discovery (fr_khonliang-bus_70862caa
 # PR 2) so non-MCP clients (the log agent) can import it without dragging in the
 # optional ``mcp`` package. Re-exported here for existing callers.
-from bus.auth import TOKEN_ENV, TOKEN_FILE_ENV, is_client_token_configured, read_client_token
+from bus.auth import TOKEN_ENV, TOKEN_FILE_ENV, read_client_token
 from bus.discovery import BUS_SOCK_PATH, _socket_live, discover_bus  # noqa: F401
 
 
@@ -161,6 +161,8 @@ class BusMCPAdapter:
         default_timeout_s: float | None = None,
         mcp_server_key: str | None = None,
         bus_token: str | None = None,
+        origin_token_file: str | Path | None = None,
+        allow_insecure_tailnet: bool = False,
     ):
         # A ``unix://<path>`` target routes over a Unix domain socket
         # (docs/bus-transport-contract.md, fr_khonliang-bus_aa5b25cf): httpx needs
@@ -197,13 +199,29 @@ class BusMCPAdapter:
         # default, so slow skills can run to completion while short calls
         # still return quickly.
         _timeout = httpx.Timeout(self.default_timeout_s)
-        token_path = Path(
-            os.environ.get("KHONLIANG_BUS_ORIGIN_TOKEN_FILE") or DEFAULT_ORIGIN_TOKEN_DIR / "clients" / "mcp.token"
-        )
-        try:
-            headers = {"Authorization": f"Bearer {read_token(token_path)}"}
-        except (OSError, ValueError):
-            headers = {}
+        explicit_origin = origin_token_file or os.environ.get("KHONLIANG_BUS_ORIGIN_TOKEN_FILE")
+        headers = {}
+        if not _is_local_bus(bus_url):
+            if explicit_origin or bus_token:
+                parsed = urlparse(bus_url)
+                try:
+                    is_cgnat = ipaddress.ip_address(parsed.hostname or "") in _TAILSCALE_IPV4
+                except ValueError:
+                    is_cgnat = False
+                secure = parsed.scheme == "https" or (
+                    parsed.scheme == "http" and (is_cgnat or allow_insecure_tailnet)
+                )
+                if not secure or not parsed.hostname or parsed.username is not None:
+                    raise ValueError("remote bus credentials require HTTPS or explicitly trusted tailnet HTTP without userinfo")
+            if explicit_origin:
+                headers = {"Authorization": f"Bearer {read_token(Path(explicit_origin).expanduser())}"}
+        else:
+            token_path = Path(explicit_origin or DEFAULT_ORIGIN_TOKEN_DIR / "clients" / "mcp.token").expanduser()
+            try:
+                headers = {"Authorization": f"Bearer {read_token(token_path)}"}
+            except (OSError, ValueError):
+                if origin_token_file:
+                    raise
         # Connect to the bus directly, never through an ambient proxy that
         # would also receive its credentials.
         if self._uds_path is not None:
@@ -1967,6 +1985,9 @@ def _resolve_default_timeout(cli_value: float | None) -> float:
     return DEFAULT_MCP_TIMEOUT_S
 
 
+_TAILSCALE_IPV4 = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _is_local_bus(addr: str) -> bool:
     """Whether ``addr`` is this host's bus (UDS or a loopback TCP host)."""
     if addr.startswith("unix://"):
@@ -2033,6 +2054,12 @@ def main():
             "(unix:// or a loopback host)."
         ),
     )
+    parser.add_argument(
+        "--origin-token-file",
+        help="MCP origin bearer file (env: KHONLIANG_BUS_ORIGIN_TOKEN_FILE); use HTTPS when available",
+    )
+    parser.add_argument("--allow-insecure-tailnet", action="store_true",
+                        help="Allow plain HTTP with credentials to any host; use only for a trusted tailnet host")
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -2046,20 +2073,22 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     bus_addr = discover_bus(args.bus)
-    # The default token file belongs to the local bus; send it to a remote bus
-    # only when the operator chose the file explicitly.
     bus_token = None
-    if is_client_token_configured(args.token_file) or _is_local_bus(bus_addr):
-        try:
+    if args.token_file:
+        logger.warning("--token-file is deprecated for MCP; use --origin-token-file for bus access")
+    try:
+        if args.token_file or _is_local_bus(bus_addr):
             bus_token = read_client_token(args.token_file)
-        except (OSError, RuntimeError, ValueError) as exc:
-            parser.error(f"cannot use bus control token: {exc}")
-    adapter = BusMCPAdapter(
-        bus_addr,
-        default_timeout_s=default_timeout,
-        mcp_server_key=args.mcp_server_key,
-        bus_token=bus_token,
-    )
+        adapter = BusMCPAdapter(
+            bus_addr,
+            default_timeout_s=default_timeout,
+            mcp_server_key=args.mcp_server_key,
+            bus_token=bus_token,
+            origin_token_file=args.origin_token_file,
+            allow_insecure_tailnet=args.allow_insecure_tailnet,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        parser.error(f"cannot configure bus credentials: {exc}")
     mcp = adapter.build()
 
     # Count the tools actually registered on the server rather than a

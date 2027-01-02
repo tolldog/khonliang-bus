@@ -19,17 +19,34 @@ All resolved from bus config (`config/bus.yaml`), with env fallbacks:
 | `github_token`              | `GITHUB_TOKEN`, `GH_TOKEN`     | GitHub API token; needs `admin:repo_hook` scope. |
 | `github_webhook_public_url` | `GITHUB_WEBHOOK_PUBLIC_URL`    | The canonical HTTPS URL GitHub delivers to — must end in `/v1/webhooks/github` (e.g. a Tailscale Funnel host). Validated at use; non-HTTPS / wrong-path is rejected. |
 | `github_webhook_secret`     | `GITHUB_WEBHOOK_SECRET`        | HMAC secret written into the hook config (same secret the receiver verifies). |
+| `github_webhook_envelope_secret` | `KHONLIANG_BUS_WEBHOOK_ENVELOPE_SECRET` | Separate HMAC key shared only with the trusted webhook intake relay. |
 | `github_owner`              | —                              | Default owner for fleet operations (e.g. the GitHub account/org). Per-call `owner` overrides. |
 
 ### Security posture
 
-The bus binds `0.0.0.0` with no auth, and these routes wield an
-`admin:repo_hook` write token. So the whole **token-backed** surface
-(install / repair / audit / fleet) is gated behind `github_webhook_admin` —
-the same opt-in posture as the provenance disclosure flag. Leave it **off**
-unless the listener is on a trusted network. `check_funnel` is the lone
-exception: it needs no token and only probes the bus's own public URL, so it
-stays ungated.
+In enforce mode, management routes (including `check_funnel`) require an
+operator origin or the full lifecycle/admin bearer. Mutating and audit
+operations also require the existing `github_webhook_admin` opt-in. Leave it
+off unless managing hooks.
+
+GitHub signs the raw body, not a delivery timestamp. In `warn`, native
+GitHub HMAC deliveries remain compatible, including duplicates. The bus
+logs repeated body digests in warn and rejects them in enforce. Receipts
+are committed with the corresponding event and pruned after seven days
+as new signed deliveries arrive. In `enforce`, direct native
+GitHub requests are rejected. If enabling GitHub deliveries, deploy a
+dedicated, path-only intake relay first. It must verify the GitHub HMAC,
+allowlist the intended repositories and event kinds, and forward only the
+GitHub webhook, never expose the bus or other services publicly.
+
+The trusted relay forwards the original bytes and `X-GitHub-Event` /
+`X-GitHub-Delivery`. It adds `X-Khonliang-Webhook-Timestamp` (Unix seconds)
+and `X-Khonliang-Webhook-Signature` (`sha256=<lowercase hex>`), computed as
+HMAC-SHA256 over `timestamp + "." + event + "." + delivery + "." + raw_body`
+with the separate envelope key. The bus checks a ±300-second window,
+binds the timestamp and delivery metadata to the body, and rejects a
+body already accepted within the receipt retention window even after
+restart or re-signing.
 
 ## REST routes
 
@@ -80,9 +97,9 @@ thin formatters over the routes above.
 
 ## Operator CLI
 
-`python -m bus.cli.webhook` is a thin dispatcher over the routes above — it
-holds no secrets (the bus resolves token/URL/secret server-side), just
-forwards `repo`/`prefix`/`owner`/`dry_run`:
+`python -m bus.cli.webhook` forwards `repo`/`prefix`/`owner`/`dry_run`. Use
+`--origin-token-file` or `KHONLIANG_BUS_ORIGIN_TOKEN_FILE` for the operator
+origin bearer. The GitHub admin token and signing keys stay server-side:
 
 ```sh
 python -m bus.cli.webhook install owner/repo [--dry-run]

@@ -744,7 +744,7 @@ def _token_bus_adapter(tmp_path, bus_token: str | None) -> BusMCPAdapter:
         "command": "unused",
         "args": [],
     }).raise_for_status()
-    a = BusMCPAdapter("http://testserver", bus_token=bus_token)
+    a = BusMCPAdapter("http://localhost", bus_token=bus_token)
     _wire_http(a, client)
     return a
 
@@ -786,7 +786,7 @@ def test_lifecycle_overrides_origin_bearer(tmp_path, monkeypatch, control_token)
     with monkeypatch.context() as patch:
         patch.setattr(httpx, "Client", lambda **kw: sync_client(transport=transport, **kw))
         patch.setattr(httpx, "AsyncClient", lambda **kw: async_client(transport=transport, **kw))
-        a = BusMCPAdapter("http://testserver", bus_token=control_token)
+        a = BusMCPAdapter("http://localhost", bus_token=control_token)
     _async_clients_to_close.append(a._async_http)
     try:
         mcp = a.build()

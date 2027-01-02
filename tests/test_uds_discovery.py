@@ -97,13 +97,13 @@ async def test_adapter_tcp_unchanged():
 
 
 class _Args:
-    host = "0.0.0.0"
+    host = "127.0.0.1"
     port = 8787
 
 
 def test_resolve_tcp_default(monkeypatch):
     monkeypatch.delenv("KHONLIANG_BUS_LISTEN", raising=False)
-    assert busmain._resolve_tcp(_Args()) == ("0.0.0.0", 8787)
+    assert busmain._resolve_tcp(_Args()) == ("127.0.0.1", 8787)
 
 
 def test_resolve_tcp_off(monkeypatch):

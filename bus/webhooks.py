@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 from typing import Any
 
 
@@ -28,11 +29,38 @@ def verify_signature(secret: str, body: bytes, signature_header: str) -> bool:
     """
     if not secret:
         return True  # no secret configured = accept all (dev mode)
-    if not signature_header or not signature_header.startswith("sha256="):
+    if not re.fullmatch(r"sha256=[0-9a-f]{64}", signature_header):
         return False
     expected_hex = signature_header.split("=", 1)[1]
     mac = hmac.new(secret.encode("utf-8"), body, hashlib.sha256)
     return hmac.compare_digest(mac.hexdigest(), expected_hex)
+
+
+# GitHub signs only the body. A trusted intake relay can additionally sign
+# the delivery metadata and its receipt time using this envelope.
+WEBHOOK_WINDOW_SECONDS = 300
+
+
+def sign_envelope(secret: str, body: bytes, timestamp: str, event: str, delivery: str) -> str:
+    prefix = f"{timestamp}.{event}.{delivery}.".encode("ascii")
+    mac = hmac.new(secret.encode("utf-8"), prefix, hashlib.sha256)
+    mac.update(body)
+    return f"sha256={mac.hexdigest()}"
+
+
+def verify_envelope(secret: str, body: bytes, timestamp: str, event: str, delivery: str,
+                    signature: str, now: int) -> bool:
+    if not (
+        re.fullmatch(r"[0-9]{1,12}", timestamp)
+        and re.fullmatch(r"[a-zA-Z0-9_]+", event)
+        and re.fullmatch(r"[a-zA-Z0-9_-]+", delivery)
+    ):
+        return False
+    return (
+        abs(now - int(timestamp)) <= WEBHOOK_WINDOW_SECONDS
+        and re.fullmatch(r"sha256=[0-9a-f]{64}", signature) is not None
+        and hmac.compare_digest(sign_envelope(secret, body, timestamp, event, delivery), signature)
+    )
 
 
 def build_topic(event_type: str, payload: dict[str, Any]) -> str:

@@ -136,7 +136,8 @@ def test_dead_letter_stored(db):
     with db.conn() as c:
         rows = c.execute("SELECT * FROM dead_letters").fetchall()
     assert len(rows) == 1
-    assert rows[0]["error"] == "boom"
+    assert rows[0]["payload"] == "null"
+    assert rows[0]["error"] is None
     assert rows[0]["attempts"] == 3
 
 

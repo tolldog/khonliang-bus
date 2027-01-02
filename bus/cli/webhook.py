@@ -29,8 +29,12 @@ import json
 import os
 import sys
 from typing import Any
+from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
+
+from bus.origin_tokens import read_token
 
 DEFAULT_BUS = os.environ.get("KHONLIANG_BUS_URL", "http://localhost:8787")
 # Generous default: fleet ops walk every matching repo serially on the bus
@@ -49,6 +53,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # with the real fallbacks.
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--bus", default=argparse.SUPPRESS, help=f"bus URL (default {DEFAULT_BUS})")
+    common.add_argument("--origin-token-file", default=argparse.SUPPRESS,
+                        help="operator origin token file (env: KHONLIANG_BUS_ORIGIN_TOKEN_FILE)")
     common.add_argument(
         "--json", action="store_true", default=argparse.SUPPRESS,
         help="print the raw JSON response",
@@ -182,7 +188,20 @@ def run(argv: list[str] | None = None, *, client: httpx.Client | None = None) ->
     want_json = getattr(args, "json", False)
     timeout = getattr(args, "timeout", DEFAULT_TIMEOUT)
     owns_client = client is None
-    client = client or httpx.Client(timeout=(None if timeout == 0 else timeout))
+    if client is None:
+        headers = {}
+        token_file = getattr(args, "origin_token_file", os.environ.get("KHONLIANG_BUS_ORIGIN_TOKEN_FILE"))
+        if token_file:
+            parsed = urlparse(bus)
+            if parsed.scheme != "https" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+                print("webhook administration credentials require HTTPS or loopback", file=sys.stderr)
+                return 1
+            try:
+                headers["Authorization"] = f"Bearer {read_token(Path(token_file).expanduser())}"
+            except (OSError, ValueError):
+                print("cannot read webhook administration credential file", file=sys.stderr)
+                return 1
+        client = httpx.Client(timeout=(None if timeout == 0 else timeout), headers=headers, trust_env=False)
     try:
         try:
             resp = _request(client, bus, args)

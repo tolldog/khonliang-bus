@@ -6,6 +6,7 @@ TCP listener (remote / transition), serving the same bus. See
 """
 
 import argparse
+import json
 import asyncio
 import contextlib
 import logging
@@ -42,14 +43,17 @@ def _env_bool(name: str, default: bool = False) -> bool:
 def _resolve_tcp(args) -> tuple[str, int] | None:
     """(host, port) to bind for TCP, or None if TCP is disabled.
 
-    ``KHONLIANG_BUS_LISTEN`` wins over --host/--port: ``host:port`` overrides,
-    ``off``/``none``/empty disables TCP entirely (UDS-only)."""
-    listen = os.environ.get("KHONLIANG_BUS_LISTEN")
+    ``--edge-listen`` (or ``KHONLIANG_BUS_LISTEN``) overrides --host/--port."""
+    listen = getattr(args, "edge_listen", os.environ.get("KHONLIANG_BUS_LISTEN"))
     if listen is not None:
         if listen.strip().lower() in {"off", "none", ""}:
             return None
-        host, _, port = listen.rpartition(":")
-        return (host or "0.0.0.0", int(port))
+        host, sep, port = listen.rpartition(":")
+        if not sep or not host or not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
+            raise SystemExit("bus: edge.listen requires host:port (use [address]:port for IPv6)")
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        return (host, int(port))
     return (args.host, args.port)
 
 
@@ -110,7 +114,9 @@ def _resolve_self_url(tcp: tuple[str, int] | None, uds_path: Path | None) -> str
     the socket so agents reach a LIVE listener instead of a dead port. (UDS-only
     requires UDS-capable agents — bus-lib Phase 2, fr_khonliang-bus-lib_042279e2.)"""
     if tcp is not None:
-        return f"http://localhost:{tcp[1]}"
+        host, port = tcp
+        host = {"0.0.0.0": "localhost", "::": "::1"}.get(host, host)
+        return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
     if uds_path is not None:
         return f"unix://{uds_path}"
     return "http://localhost:8787"
@@ -237,7 +243,15 @@ def _setup_file_logging(raw_log_dir: str | None) -> str:
 def main():
     parser = argparse.ArgumentParser(description="khonliang-bus agent platform")
     parser.add_argument("--port", type=int, default=8787)
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--host", default="127.0.0.1", help="TCP bind address (default: loopback)")
+    parser.add_argument("--edge-listen", default=os.environ.get("KHONLIANG_BUS_LISTEN"),
+                        help="edge.listen host:port override (env: KHONLIANG_BUS_LISTEN)")
+    parser.add_argument("--edge-routes-mode", choices=("warn", "enforce"),
+                        default=os.environ.get("KHONLIANG_BUS_EDGE_ROUTES_MODE", "warn"),
+                        help="edge.routes.mode (env: KHONLIANG_BUS_EDGE_ROUTES_MODE)")
+    parser.add_argument("--trace-payload-capture", action="store_true",
+                        default=_env_bool("KHONLIANG_BUS_TRACE_PAYLOAD_CAPTURE"),
+                        help="Persist raw arguments and errors in traces and dead letters (off by default)")
     parser.add_argument("--db", default="data/bus.db")
     parser.add_argument(
         "--origin-token-dir",
@@ -324,6 +338,15 @@ def main():
     log_dir = _setup_file_logging(args.log_dir)
 
     tcp = _resolve_tcp(args)
+    if args.edge_listen is None and args.host == "127.0.0.1":
+        logger.warning(
+            "bus: TCP is loopback-only by default; existing remote TCP clients require an explicit "
+            "--edge-listen HOST:PORT (KHONLIANG_BUS_LISTEN) or --host"
+        )
+    try:
+        toll_devices = json.loads(os.environ.get("KHONLIANG_BUS_TOLL_DEVICE_VERIFIERS", "{}"))
+    except json.JSONDecodeError:
+        parser.error("KHONLIANG_BUS_TOLL_DEVICE_VERIFIERS must be a JSON object")
     # Absolutize a custom --uds: bus_url (unix://<path>) is forwarded to spawned
     # agents launched under their OWN cwd, so a relative path would resolve to a
     # different socket than the bus bound.
@@ -373,6 +396,10 @@ def main():
             "bus_url": bus_url,
             "origin_token_dir": args.origin_token_dir,
             "ws_auth": args.ws_auth,
+            "edge": {"routes": {"mode": args.edge_routes_mode}, "listen": args.edge_listen,
+                     "toll_devices": toll_devices},
+            "traces": {"payload_capture": args.trace_payload_capture},
+            "async_results": {"payload_capture": _env_bool("KHONLIANG_BUS_ASYNC_RESULT_PAYLOAD_CAPTURE", True)},
             "provenance_disclose_full": args.provenance_disclose_full,
             # L0 fleet logging (empty string disables → agents spawn to DEVNULL).
             "agent_log_dir": log_dir or None,

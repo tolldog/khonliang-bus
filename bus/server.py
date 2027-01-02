@@ -12,6 +12,7 @@ Endpoints organized by concern:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -35,12 +36,13 @@ from pydantic import BaseModel
 from bus.artifacts import ArtifactStore, view_response
 from bus.auth import bearer_matches
 from bus.db import BusDB
+from bus.edge import EdgePolicy, RouteGate
 from bus.flows import FlowEngine
 from bus.orchestrator import Orchestrator
 from bus.origin_tokens import DEFAULT_ORIGIN_TOKEN_DIR, TRUSTED_ORIGINS, OriginTokens
 from bus.scheduler import SchedulerIntegration
 from bus.versions import validate_collaboration_requirements
-from bus.webhooks import build_topic, summarize, verify_signature
+from bus.webhooks import build_topic, summarize, verify_envelope, verify_signature
 from bus import webhook_install
 
 logger = logging.getLogger(__name__)
@@ -321,7 +323,12 @@ class BusServer:
     def __init__(self, db: BusDB, config: dict[str, Any] | None = None):
         self.db = db
         self.config = config or {}
-        self.origin_tokens = OriginTokens(self.config.get("origin_token_dir", DEFAULT_ORIGIN_TOKEN_DIR))
+        edge = self.config.get("edge", {})
+        self.edge = EdgePolicy(edge.get("routes", {}).get("mode", "warn"))
+        self.db.trace_payload_capture = self.config.get("traces", {}).get("payload_capture", False) is True
+        self.async_result_payload_capture = self.config.get("async_results", {}).get("payload_capture", True) is True
+        self.origin_tokens = OriginTokens(self.config.get("origin_token_dir", DEFAULT_ORIGIN_TOKEN_DIR),
+                                          toll_devices=edge.get("toll_devices"))
         self.ws_auth = self.config.get("ws_auth", "warn")
         if self.ws_auth not in ("warn", "enforce"):
             raise ValueError("ws_auth must be 'warn' or 'enforce'")
@@ -490,7 +497,6 @@ class BusServer:
             db, self._http,
             ollama_url=self.config.get("ollama_url", "http://localhost:11434"),
             default_model=self.config.get("orchestrator_model", "qwen2.5:7b"),
-            bus_url=self.config.get("bus_url", "http://localhost:8787"),
         )
         self.scheduler = SchedulerIntegration(db)
 
@@ -2061,9 +2067,9 @@ class BusServer:
             "operation": req.operation,
             "session_id": req.session_id,
             "response_mode": req.response_mode,
-            "result": response.get("result"),
-            "error": response.get("error"),
         }
+        if self.async_result_payload_capture:
+            payload.update(result=response.get("result"), error=response.get("error"))
         try:
             self.artifacts.create(
                 kind="async_request_result",
@@ -2102,11 +2108,12 @@ class BusServer:
 
     async def publish(self, req: PublishRequest) -> dict:
         msg_id = self.db.publish_message(req.topic, req.payload, req.source)
-        # Notify WebSocket subscribers
-        await self._push_to_subscribers(req.topic, msg_id)
-        # Wake any long-poll waiters so they can re-check their topic filters
-        self._notify_waiters()
+        await self.notify_published(req.topic, msg_id)
         return {"id": msg_id, "topic": req.topic}
+
+    async def notify_published(self, topic: str, msg_id: int) -> None:
+        await self._push_to_subscribers(topic, msg_id)
+        self._notify_waiters()
 
     def _notify_waiters(self) -> None:
         """Signal all active long-poll waiters that a new event was published."""
@@ -2234,13 +2241,17 @@ class BusServer:
                 await ws.send_json(msg)
             while True:
                 data = await ws.receive_text()
-                # Client can send ack/nack over the WebSocket too
+                # Clients can acknowledge a delivery over the same connection.
                 try:
                     cmd = json.loads(data)
-                    if cmd.get("type") == "ack":
-                        self.db.ack_message(subscriber_id, topic, cmd["message_id"])
-                except (json.JSONDecodeError, KeyError):
-                    pass
+                except json.JSONDecodeError:
+                    cmd = None
+                frame = cmd.get("type") if isinstance(cmd, dict) else None
+                if not self.edge.frame("/v1/subscribe", frame, "agent", True):
+                    await ws.close(code=1008)
+                    return
+                if frame == "ack" and type(cmd.get("message_id")) is int:
+                    self.db.ack_message(subscriber_id, topic, cmd["message_id"])
         except WebSocketDisconnect:
             pass
         finally:
@@ -3140,14 +3151,22 @@ class BusServer:
 
         try:
             while True:
-                data = await ws.receive_json()
-                msg_type = data.get("type", "")
-
+                try:
+                    data = await ws.receive_json()
+                except json.JSONDecodeError:
+                    data = None
+                msg_type = data.get("type") if isinstance(data, dict) else None
+                if not self.edge.frame("/v1/agent", msg_type, origin, origin == "agent" and principal is not None):
+                    if msg_type == "register":
+                        await reject_registration("matching agent credential required")
+                    else:
+                        await ws.close(code=1008)
+                    return
+                if not isinstance(data, dict):
+                    continue
                 if msg_type == "register" and agent_id is None:
                     claimed_id = data.get("id")
                     authenticated = (origin, principal) == ("agent", claimed_id)
-                    if not authenticated:
-                        logger.warning("ws_unauthenticated_register agent_id=%r mode=%s", claimed_id, self.ws_auth)
                     if not isinstance(claimed_id, str) or not claimed_id:
                         await reject_registration("agent id required")
                         return
@@ -3511,7 +3530,9 @@ class BusServer:
             trace = self.db.get_trace(req.trace_id)
             if trace:
                 last_step = trace[-1]
-                original_args = last_step.get("args", {}) or {}
+                original_args = last_step.get("args")
+                if original_args is None:
+                    return {"error": "trace has no captured args to retry", "trace_id": req.trace_id}
                 merged_args = {**original_args, **req.retry_with}
                 logger.info(
                     "Push-back on %s.%s — retrying with merged context",
@@ -3756,6 +3777,12 @@ def create_app(
 
     app = FastAPI(title="khonliang-bus", version="0.2.0", lifespan=lifespan)
     app.state.bus = bus
+    app.add_middleware(RouteGate, routes=app.routes, policy=bus.edge, identify=bus.origin_tokens.identify,
+                       bus_token=bus_token, control_token=control_token)
+
+    @app.get("/", include_in_schema=False, status_code=204)
+    def public_endpoint():
+        """A content-free landing endpoint, not a bus health check."""
 
     def require_agent_identity(agent_id: str, request: Request) -> None:
         if bus.origin_tokens.identify(request.headers.get("authorization")) != ("agent", agent_id):
@@ -4039,47 +4066,33 @@ def create_app(
 
     @app.post("/v1/webhooks/github")
     async def github_webhook(request: Request):
-        """Receive a GitHub webhook and publish it as a bus event.
-
-        GitHub posts JSON with ``X-GitHub-Event`` and (optionally)
-        ``X-Hub-Signature-256``. We verify the signature against the
-        configured secret, then publish to ``github.<event>[.<action>]``
-        with a summarized payload plus the full GitHub body.
-
-        Auth:
-          - Normal: ``github_webhook_secret`` (config) or
-            ``GITHUB_WEBHOOK_SECRET`` (env) must be set. Invalid
-            signature → 401.
-          - Dev-only: if no secret is set AND
-            ``github_webhook_allow_unsigned`` is True in config, unsigned
-            requests are accepted. Otherwise, no-secret deployments
-            reject all posts with 503 to prevent forged-event footguns.
-        """
+        """Accept native GitHub HMAC in warn; enforce a timestamped envelope."""
         raw = await request.body()
-        sig = request.headers.get("X-Hub-Signature-256", "")
         event_type = request.headers.get("X-GitHub-Event", "unknown")
         delivery_id = request.headers.get("X-GitHub-Delivery", "")
-
-        secret = bus.config.get("github_webhook_secret", "") or os.environ.get(
-            "GITHUB_WEBHOOK_SECRET", ""
-        )
-        allow_unsigned = bool(bus.config.get("github_webhook_allow_unsigned", False))
-
-        if not secret and not allow_unsigned:
-            logger.warning(
-                "GitHub webhook rejected — no secret configured and "
-                "github_webhook_allow_unsigned is not set (delivery=%s)",
-                delivery_id,
+        secret = bus.config.get("github_webhook_secret", "") or os.environ.get("GITHUB_WEBHOOK_SECRET", "")
+        timestamp = request.headers.get("X-Khonliang-Webhook-Timestamp")
+        signature = request.headers.get("X-Khonliang-Webhook-Signature")
+        if timestamp is not None or signature is not None:
+            envelope_secret = bus.config.get("github_webhook_envelope_secret", "") or os.environ.get(
+                "KHONLIANG_BUS_WEBHOOK_ENVELOPE_SECRET", ""
             )
-            return JSONResponse(
-                status_code=503,
-                content={"error": "webhook receiver not configured — set github_webhook_secret or github_webhook_allow_unsigned"},
-            )
-
-        if not verify_signature(secret, raw, sig):
-            logger.warning("GitHub webhook signature check failed (delivery=%s)", delivery_id)
-            return JSONResponse(status_code=401, content={"error": "invalid signature"})
-
+            if not envelope_secret:
+                return JSONResponse(status_code=503, content={"error": "webhook envelope receiver not configured"})
+            if not verify_envelope(envelope_secret, raw, timestamp or "", event_type, delivery_id,
+                                   signature or "", int(time.time())):
+                return JSONResponse(status_code=401, content={"error": "invalid or stale webhook envelope"})
+            authenticated = True
+        else:
+            allow_unsigned = bus.config.get("github_webhook_allow_unsigned") is True
+            if not secret and not allow_unsigned and bus.edge.mode == "warn":
+                return JSONResponse(status_code=503, content={"error": "webhook receiver not configured"})
+            if secret and not verify_signature(secret, raw, request.headers.get("X-Hub-Signature-256", "")):
+                return JSONResponse(status_code=401, content={"error": "invalid signature"})
+            authenticated = bool(secret)
+            kind = "webhook" if authenticated else "unknown"
+            if not bus.edge.permits(False, "POST /v1/webhooks/github", kind):
+                return JSONResponse(status_code=401, content={"error": "timestamped webhook signature required"})
         try:
             payload = json.loads(raw) if raw else {}
         except json.JSONDecodeError as e:
@@ -4097,24 +4110,26 @@ def create_app(
 
         # Publish the summary + the full payload so subscribers can
         # pick whichever level of detail they need.
-        result = await bus.publish(PublishRequest(
-            topic=topic,
-            payload={"summary": summary, "github": payload},
-            source="github-webhook",
-        ))
-        logger.info("GitHub webhook %s (delivery=%s) → %s msg=%s", event_type, delivery_id, topic, result.get("id"))
-        return {"status": "published", "topic": topic, "message_id": result.get("id"), "delivery_id": delivery_id}
+        event = {"summary": summary, "github": payload}
+        if authenticated:
+            msg_id, replay = bus.db.publish_webhook(topic, event, hashlib.sha256(raw).digest(),
+                                                    enforce=bus.edge.mode == "enforce")
+            if replay:
+                bus.edge.permits(False, "POST /v1/webhooks/github:replay", "webhook")
+            if msg_id is None:
+                return JSONResponse(status_code=409, content={"error": "webhook replay"})
+        else:
+            msg_id = bus.db.publish_message(topic, event, "github-webhook")
+        await bus.notify_published(topic, msg_id)
+        return {"status": "published", "topic": topic, "message_id": msg_id, "delivery_id": delivery_id}
 
     # -- outbound webhook management (install / audit / repair) --
     #
     # These routes call the GitHub API with an admin:repo_hook token to
     # CREATE/PATCH/DELETE repo webhooks pointing back at this bus. The token
-    # is a real write credential, and the bus binds 0.0.0.0 with no auth, so
-    # the whole token-backed surface is gated behind an explicit opt-in
-    # (``github_webhook_admin`` config or ``KHONLIANG_BUS_WEBHOOK_ADMIN`` env)
-    # — same posture as the provenance disclose flag. ``check_funnel`` is the
-    # one exception: it needs no token (it only probes the bus's own public
-    # URL), so it stays ungated as a plain reachability check.
+    # is a real write credential. Token-backed operations also require explicit
+    # opt-in (``github_webhook_admin`` or ``KHONLIANG_BUS_WEBHOOK_ADMIN``).
+    # The edge admin policy includes the reachability probe.
 
     def _webhook_admin_enabled() -> bool:
         if bool(bus.config.get("github_webhook_admin", False)):
@@ -4392,11 +4407,8 @@ def create_app(
     async def webhook_manage_check_funnel():
         """Probe the configured public webhook URL for bus reachability.
 
-        Ungated and token-free: it only POSTs a deliberately-invalid body to
-        the bus's own ``/v1/webhooks/github`` (rejected pre-publish), so it
-        leaks no repo state and needs no admin credential. The echoed URL is
-        redacted to host+path so an ungated caller can't read back any
-        userinfo / query-string token embedded in the configured URL.
+        POST a deliberately invalid body to the configured webhook intake
+        (rejected before publishing). Return only the redacted URL.
         """
         public_url = _resolve_webhook_public_url()
         if not public_url:
@@ -4407,7 +4419,7 @@ def create_app(
         # A bad URL *shape* is a local config error, not a reachability result:
         # reject it with 400 (like the other routes) so a client's
         # raise_for_status() doesn't misread a misconfig as "bus unreachable".
-        # Don't echo the raw URL in the error (ungated endpoint).
+        # Don't echo the raw URL in the error.
         try:
             webhook_install.validate_target_url(public_url)
         except ValueError:
@@ -4446,7 +4458,9 @@ def create_app(
     async def subscribe(ws: WebSocket):
         origin, principal = bus.origin_tokens.identify(ws.headers.get("authorization"))
         await ws.accept()
-        if origin != "agent" or principal is None:
+        authenticated = origin == "agent" and principal is not None
+        # Keep the existing authenticated subscription floor in warn mode too.
+        if not bus.edge.frame("/v1/subscribe", "subscribe", origin, authenticated) or not authenticated:
             await ws.close(code=1008)
             return
         try:
@@ -4788,11 +4802,17 @@ def create_app(
 
     @app.post("/v1/orchestrate")
     async def orchestrate(req: OrchestrateRequest):
+        async def dispatch(agent_type: str, operation: str, args: dict) -> dict:
+            return await bus.handle_request(RequestMessage(
+                agent_type=agent_type, operation=operation, args=args, timeout=30,
+            ))
+
         return await bus.orchestrator.orchestrate(
             task=req.task,
             context=req.context,
             model=req.model,
             trace_id=req.trace_id,
+            dispatch=dispatch,
         )
 
     # -- scheduler --
