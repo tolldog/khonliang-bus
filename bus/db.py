@@ -10,12 +10,15 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+WEBHOOK_REPLAY_RETENTION_SECONDS = 7 * 86400
 
 #: Provenance authority for a learning, highest wins on merge (operator
 #: confirmation outranks agent self-discovery) — fr_khonliang-bus_ffd4cf00.
@@ -106,7 +109,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_topic ON messages(topic, sequence);
 
 -- A replay receipt and its event are committed in the same transaction.
 CREATE TABLE IF NOT EXISTS webhook_receipts (
-    digest BLOB PRIMARY KEY NOT NULL
+    digest BLOB PRIMARY KEY NOT NULL,
+    received_at INTEGER NOT NULL
 );
 
 -- Supports list_topics()'s GROUP BY topic + MIN/MAX(created_at) +
@@ -291,6 +295,10 @@ class BusDB:
             c.executescript(SCHEMA)
             c.execute("BEGIN IMMEDIATE")
             self._migrate_registration_columns(c)
+            if "received_at" not in {row[1] for row in c.execute("PRAGMA table_info(webhook_receipts)")}:
+                c.execute("ALTER TABLE webhook_receipts ADD COLUMN received_at INTEGER NOT NULL DEFAULT 0")
+                c.execute("UPDATE webhook_receipts SET received_at = ?", (int(time.time()),))
+            c.execute("CREATE INDEX IF NOT EXISTS idx_webhook_receipts_received ON webhook_receipts(received_at)")
             columns = {row[1] for row in c.execute("PRAGMA table_info(trace_steps)")}
             if "origin" not in columns:
                 c.execute("ALTER TABLE trace_steps ADD COLUMN origin TEXT")
@@ -652,26 +660,35 @@ class BusDB:
 
     # -- messages (pub/sub) --
 
-    def publish_message(
-        self, topic: str, payload: Any, source: str, *,
-        webhook_receipt: bytes | None = None,
-    ) -> int | None:
+    def publish_message(self, topic: str, payload: Any, source: str) -> int:
         with self.conn() as c:
-            if webhook_receipt is not None:
-                if not c.execute(
-                    "INSERT INTO webhook_receipts (digest) VALUES (?) ON CONFLICT(digest) DO NOTHING",
-                    (webhook_receipt,),
-                ).rowcount:
-                    return None
-            seq = c.execute(
-                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM messages WHERE topic = ?",
-                (topic,),
-            ).fetchone()[0]
-            c.execute(
-                "INSERT INTO messages (topic, payload, source, sequence) VALUES (?, ?, ?, ?)",
-                (topic, json.dumps(payload), source, seq),
-            )
-            return c.execute("SELECT last_insert_rowid()").fetchone()[0]
+            return self._insert_message(c, topic, payload, source)
+
+    def publish_webhook(self, topic: str, payload: Any, digest: bytes, *, enforce: bool) -> tuple[int | None, bool]:
+        now = int(time.time())
+        with self.conn() as c:
+            c.execute("DELETE FROM webhook_receipts WHERE received_at < ?", (now - WEBHOOK_REPLAY_RETENTION_SECONDS,))
+            replay = not c.execute(
+                "INSERT INTO webhook_receipts (digest, received_at) VALUES (?, ?) ON CONFLICT(digest) DO NOTHING",
+                (digest, now),
+            ).rowcount
+            if replay:
+                if enforce:
+                    return None, True
+                c.execute("UPDATE webhook_receipts SET received_at = ? WHERE digest = ?", (now, digest))
+            return self._insert_message(c, topic, payload, "github-webhook"), replay
+
+    @staticmethod
+    def _insert_message(c: sqlite3.Connection, topic: str, payload: Any, source: str) -> int:
+        seq = c.execute(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM messages WHERE topic = ?",
+            (topic,),
+        ).fetchone()[0]
+        cursor = c.execute(
+            "INSERT INTO messages (topic, payload, source, sequence) VALUES (?, ?, ?, ?)",
+            (topic, json.dumps(payload), source, seq),
+        )
+        return cursor.lastrowid
 
     def get_messages(
         self, topic: str, after_id: int = 0, limit: int = 100
@@ -885,7 +902,8 @@ class BusDB:
         with self.conn() as c:
             c.execute(
                 "INSERT INTO dead_letters (topic, payload, source, agent_id, operation, error, attempts) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (topic, json.dumps(payload), source, agent_id, operation, error, attempts),
+                (topic, json.dumps(payload) if self.trace_payload_capture else "null", source,
+                 agent_id, operation, error if self.trace_payload_capture else None, attempts),
             )
 
     # -- sessions --

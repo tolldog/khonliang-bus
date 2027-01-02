@@ -30,8 +30,10 @@ operations also require the existing `github_webhook_admin` opt-in. Leave it
 off unless managing hooks.
 
 GitHub signs the raw body, not a delivery timestamp. In `warn`, native
-GitHub HMAC deliveries remain compatible, and the bus rejects replays by
-committing the body digest with the event. In `enforce`, direct native
+GitHub HMAC deliveries remain compatible, including duplicates. The bus
+logs repeated body digests in warn and rejects them in enforce. Receipts
+are committed with the corresponding event and pruned after seven days
+as new signed deliveries arrive. In `enforce`, direct native
 GitHub requests are rejected. If enabling GitHub deliveries, deploy a
 dedicated, path-only intake relay first. It must verify the GitHub HMAC,
 allowlist the intended repositories and event kinds, and forward only the
@@ -43,7 +45,8 @@ and `X-Khonliang-Webhook-Signature` (`sha256=<lowercase hex>`), computed as
 HMAC-SHA256 over `timestamp + "." + event + "." + delivery + "." + raw_body`
 with the separate envelope key. The bus checks a ±300-second window,
 binds the timestamp and delivery metadata to the body, and rejects a
-previously accepted body even after restart or re-signing.
+body already accepted within the receipt retention window even after
+restart or re-signing.
 
 ## REST routes
 

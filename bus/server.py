@@ -326,6 +326,7 @@ class BusServer:
         edge = self.config.get("edge", {})
         self.edge = EdgePolicy(edge.get("routes", {}).get("mode", "warn"))
         self.db.trace_payload_capture = self.config.get("traces", {}).get("payload_capture", False) is True
+        self.async_result_payload_capture = self.config.get("async_results", {}).get("payload_capture", True) is True
         self.origin_tokens = OriginTokens(self.config.get("origin_token_dir", DEFAULT_ORIGIN_TOKEN_DIR),
                                           toll_devices=edge.get("toll_devices"))
         self.ws_auth = self.config.get("ws_auth", "warn")
@@ -2066,9 +2067,9 @@ class BusServer:
             "operation": req.operation,
             "session_id": req.session_id,
             "response_mode": req.response_mode,
-            "result": response.get("result"),
-            "error": response.get("error"),
         }
+        if self.async_result_payload_capture:
+            payload.update(result=response.get("result"), error=response.get("error"))
         try:
             self.artifacts.create(
                 kind="async_request_result",
@@ -3166,8 +3167,6 @@ class BusServer:
                 if msg_type == "register" and agent_id is None:
                     claimed_id = data.get("id")
                     authenticated = (origin, principal) == ("agent", claimed_id)
-                    if not authenticated:
-                        logger.warning("ws_unauthenticated_register mode=%s principal_kind=%s", self.ws_auth, origin)
                     if not isinstance(claimed_id, str) or not claimed_id:
                         await reject_registration("agent id required")
                         return
@@ -4111,13 +4110,16 @@ def create_app(
 
         # Publish the summary + the full payload so subscribers can
         # pick whichever level of detail they need.
-        # Keep digests even beyond the envelope window: a captured native
-        # GitHub request could otherwise be re-enveloped later by the relay.
-        receipt = hashlib.sha256(raw).digest() if authenticated else None
-        msg_id = bus.db.publish_message(topic, {"summary": summary, "github": payload},
-                                        "github-webhook", webhook_receipt=receipt)
-        if msg_id is None:
-            return JSONResponse(status_code=409, content={"error": "webhook replay"})
+        event = {"summary": summary, "github": payload}
+        if authenticated:
+            msg_id, replay = bus.db.publish_webhook(topic, event, hashlib.sha256(raw).digest(),
+                                                    enforce=bus.edge.mode == "enforce")
+            if replay:
+                bus.edge.permits(False, "POST /v1/webhooks/github:replay", "webhook")
+            if msg_id is None:
+                return JSONResponse(status_code=409, content={"error": "webhook replay"})
+        else:
+            msg_id = bus.db.publish_message(topic, event, "github-webhook")
         await bus.notify_published(topic, msg_id)
         return {"status": "published", "topic": topic, "message_id": msg_id, "delivery_id": delivery_id}
 

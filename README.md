@@ -123,14 +123,18 @@ namespaced by agent id, for example `developer-primary_next_work_unit`.
 
 - `edge.routes.mode` (`--edge-routes-mode`, `KHONLIANG_BUS_EDGE_ROUTES_MODE`)
   defaults to `warn`. Watch `edge_route_denial` for the route template and
-  principal kind. In `enforce`, send an origin bearer on normal HTTP calls,
+  principal kind, rate-limited to one line per route and kind per minute.
+  In `enforce`, send an origin bearer on normal HTTP calls,
   including `GET /v1/health`, framework docs, and discovery. `GET /` is the
   only public endpoint (empty `204`, not a health check). Agent WebSocket
   registration and subscription keep their existing identity checks.
-- TCP binds `127.0.0.1` by default. Set `--host`/`--port` or use
-  `edge.listen` (`--edge-listen HOST:PORT`, `KHONLIANG_BUS_LISTEN`) explicitly
-  for a different bind, such as a Tailscale address. Preserve the UDS and
-  loopback clients when planning the change.
+- **Before upgrading an existing remote listener:** TCP now defaults to
+  `127.0.0.1`. Preserve the already firewalled dual-access deployment by
+  explicitly setting `KHONLIANG_BUS_LISTEN=0.0.0.0:8788` for main and
+  `KHONLIANG_BUS_LISTEN=0.0.0.0:8789` for dev before restarting either
+  service. Keep the existing loopback/Tailscale firewall guard in place.
+  For another reviewed binding, set `edge.listen` (`--edge-listen HOST:PORT`
+  or `KHONLIANG_BUS_LISTEN`) or `--host`/`--port`.
 - `edge.toll_devices` (`KHONLIANG_BUS_TOLL_DEVICE_VERIFIERS`) takes a JSON
   object mapping a device name to a lowercase SHA-256 hex verifier of its
   random bearer, without the file's trailing newline. Give each enrolled
@@ -139,13 +143,21 @@ namespaced by agent id, for example `developer-primary_next_work_unit`.
   the bus revokes that device's bearer.
 - `traces.payload_capture` defaults to `false`
   (`--trace-payload-capture`, `KHONLIANG_BUS_TRACE_PAYLOAD_CAPTURE`). New
-  trace steps keep metadata but no raw args or error body. Push-back cannot
-  automatically replay a step without recorded args. This does not scrub old
-  traces or change retention for messages, artifacts, or dead letters.
+  trace steps and dead letters keep metadata but no raw args or error body.
+  Push-back cannot automatically replay a step without recorded args. This
+  does not scrub existing records.
+- `async_results.payload_capture` (`KHONLIANG_BUS_ASYNC_RESULT_PAYLOAD_CAPTURE`)
+  is separate and defaults to `true`: async callers fetch the result or error
+  body from the returned artifact ID. Set it to `false` only if callers can
+  work with status/metadata alone. It does not affect unrelated artifacts.
 
-Once the Bus edge is enforced, front only the bus on private Tailscale
-HTTPS, not the Dispatcher HTTP API or any Store or Genealogy viewer. On the
-laptop, invoke the MCP adapter as:
+Until the private Tailscale HTTPS front exists, the existing restricted
+tailnet HTTP path remains supported on `100.64.0.0/10` addresses. For an
+existing trusted tailnet hostname, explicitly pass `--allow-insecure-tailnet`
+temporarily. In warn mode the adapter can still start without a token if
+none is configured. Once enforced, front only the bus with private
+Tailscale HTTPS, not the Dispatcher HTTP API or any Store or Genealogy
+viewer. On the laptop, invoke the MCP adapter as:
 
 ```sh
 python -m bus.mcp_adapter --bus https://<bus-tailnet-name> \
@@ -166,8 +178,9 @@ intake requirements.
 `POST /v1/install`, `DELETE /v1/install/{id}` and
 `POST /v1/install/{id}/{start,stop,restart}` require
 `Authorization: Bearer <token>` on every listener (TCP and UDS). Requests
-without an authorized credential return `401`. `GET /v1/install` uses the
-ordinary edge origin credential in enforce mode.
+without an authorized credential return `401`. In enforce mode,
+`GET /v1/install` accepts either an ordinary origin bearer or the full
+lifecycle bearer (for existing deploy readiness checks).
 Lifecycle credentials are separate from request-origin credentials.
 
 The token lives in a file readable only by the bus's service user:
@@ -191,8 +204,9 @@ Prefer files over token values in the environment.
 
 A host-local operator MCP process can start, stop and restart installed
 agents using the separate control token, but cannot install, replace or
-uninstall commands with that credential. Remote laptop MCP does not take a
-lifecycle token.
+uninstall commands with that credential. `--token-file` remains available
+with a deprecation warning for legacy MCP control clients. Do not provision
+laptop MCP with lifecycle credentials for the new setup.
 Configure the bus with `--control-token-file <path>` or
 `KHONLIANG_BUS_CONTROL_TOKEN_FILE` to enable a distinct control token. The bus
 creates and validates that file like the full token.

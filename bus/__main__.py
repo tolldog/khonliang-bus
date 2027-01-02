@@ -251,7 +251,7 @@ def main():
                         help="edge.routes.mode (env: KHONLIANG_BUS_EDGE_ROUTES_MODE)")
     parser.add_argument("--trace-payload-capture", action="store_true",
                         default=_env_bool("KHONLIANG_BUS_TRACE_PAYLOAD_CAPTURE"),
-                        help="Persist raw arguments and errors in trace steps (off by default)")
+                        help="Persist raw arguments and errors in traces and dead letters (off by default)")
     parser.add_argument("--db", default="data/bus.db")
     parser.add_argument(
         "--origin-token-dir",
@@ -338,6 +338,11 @@ def main():
     log_dir = _setup_file_logging(args.log_dir)
 
     tcp = _resolve_tcp(args)
+    if args.edge_listen is None and args.host == "127.0.0.1":
+        logger.warning(
+            "bus: TCP is loopback-only by default; existing remote TCP clients require an explicit "
+            "--edge-listen HOST:PORT (KHONLIANG_BUS_LISTEN) or --host"
+        )
     try:
         toll_devices = json.loads(os.environ.get("KHONLIANG_BUS_TOLL_DEVICE_VERIFIERS", "{}"))
     except json.JSONDecodeError:
@@ -394,6 +399,7 @@ def main():
             "edge": {"routes": {"mode": args.edge_routes_mode}, "listen": args.edge_listen,
                      "toll_devices": toll_devices},
             "traces": {"payload_capture": args.trace_payload_capture},
+            "async_results": {"payload_capture": _env_bool("KHONLIANG_BUS_ASYNC_RESULT_PAYLOAD_CAPTURE", True)},
             "provenance_disclose_full": args.provenance_disclose_full,
             # L0 fleet logging (empty string disables → agents spawn to DEVNULL).
             "agent_log_dir": log_dir or None,

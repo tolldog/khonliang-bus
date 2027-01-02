@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import time
+from threading import Lock
 
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
@@ -15,6 +17,7 @@ logger = logging.getLogger(__name__)
 # be an exact method/template match; no credentials are sourced from proxies.
 PUBLIC_HTTP = frozenset({("GET", "/")})
 HTTP_POLICIES = {
+    ("GET", "/v1/install"): "readiness",
     ("POST", "/v1/install"): "lifecycle",
     ("DELETE", "/v1/install/{agent_id}"): "lifecycle",
     **{("POST", f"/v1/install/{{agent_id}}/{action}"): "control"
@@ -36,11 +39,20 @@ class EdgePolicy:
         if mode not in ("warn", "enforce"):
             raise ValueError("edge.routes.mode must be warn or enforce")
         self.mode = mode
+        self._next_log: dict[tuple[str, str], float] = {}
+        self._log_lock = Lock()
 
     def permits(self, allowed: bool, route: str, kind: str) -> bool:
         if allowed:
             return True
-        logger.warning("edge_route_denial mode=%s route=%s principal_kind=%s", self.mode, route, kind)
+        key = route, kind
+        now = time.monotonic()
+        with self._log_lock:
+            emit = now >= self._next_log.get(key, 0.0)
+            if emit:
+                self._next_log[key] = now + 60
+        if emit:
+            logger.warning("edge_route_denial mode=%s route=%s principal_kind=%s", self.mode, route, kind)
         return self.mode == "warn"
 
     def frame(self, path: str, frame: object, kind: str, authenticated: bool) -> bool:
@@ -85,6 +97,8 @@ class RouteGate:
                 kind = "control"
             if policy == "admin":
                 allowed = kind in {"admin", "operator"}
+            elif policy == "readiness":
+                allowed = allowed or kind == "admin"
             if not self.policy.permits(allowed, f"{method if template != '<unmatched>' else 'HTTP'} {template}", kind):
                 response = JSONResponse({"detail": "required credential missing or invalid"}, status_code=401,
                                         headers={"WWW-Authenticate": "Bearer"})

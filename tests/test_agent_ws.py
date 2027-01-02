@@ -359,12 +359,16 @@ def test_agent_ws_request_round_trip(tmp_path):
     assert r["result"] == {"echoed": {"msg": "hello"}}
 
 
-def test_agent_ws_async_request_creates_result_artifact(tmp_path):
+@pytest.mark.parametrize("capture", [None, False])
+def test_agent_ws_async_request_creates_result_artifact(tmp_path, capture):
     """Async requests return a receipt and persist the eventual result."""
     directory = tmp_path / "tokens"
     db = BusDB(str(tmp_path / "test.db"))
     db.install_agent("async-caller", "test", "unused", [], str(tmp_path), "")
-    app = create_app(db_path=db.db_path, config={"origin_token_dir": directory, "lazy_eligible": ["async-caller"]})
+    config = {"origin_token_dir": directory, "lazy_eligible": ["async-caller"]}
+    if capture is not None:
+        config["async_results"] = {"payload_capture": capture}
+    app = create_app(db_path=db.db_path, config=config)
     registered = threading.Event()
     observed = {}
 
@@ -438,7 +442,10 @@ def test_agent_ws_async_request_creates_result_artifact(tmp_path):
             content = client.get(f"/v1/artifacts/{artifact_id}/content").json()
             payload = json.loads(content["text"])
             assert payload["status"] == "ok"
-            assert payload["result"] == {"echoed": {"msg": "hello"}}
+            if capture is False:
+                assert "result" not in payload and "error" not in payload
+            else:
+                assert payload["result"] == {"echoed": {"msg": "hello"}}
 
 def test_ws_register_persists_welcome(client):
     """fr_khonliang-bus_f96722dd: WS register path must persist welcome

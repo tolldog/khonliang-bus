@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from bus.db import WEBHOOK_REPLAY_RETENTION_SECONDS
 from bus.mcp_adapter import BusMCPAdapter
 from bus.server import create_app
 from tests.conftest import BUS_AUTH, TEST_BUS_TOKEN, agent_auth
@@ -38,6 +39,8 @@ def test_named_laptop_bearer_cannot_use_admin_routes(tmp_path):
         assert client.get("/v1/health", headers=headers).status_code == 200
         assert client.get("/v1/webhooks/manage/check_funnel", headers=headers).status_code == 401
         assert client.get("/v1/webhooks/manage/check_funnel", headers=BUS_AUTH).status_code == 400
+        assert client.get("/v1/install", headers=BUS_AUTH).status_code == 200
+        assert client.get("/v1/install").status_code == 401
 
 
 def test_warn_logs_template_without_path_arguments(tmp_path, caplog):
@@ -47,6 +50,18 @@ def test_warn_logs_template_without_path_arguments(tmp_path, caplog):
     assert "mode=warn route=GET /v1/session/{session_id} principal_kind=unknown" in caplog.text
     assert "hidden-path-value" not in caplog.text
     assert "hidden-query" not in caplog.text
+
+
+def test_denial_logs_are_rate_limited_per_route_and_kind(tmp_path, caplog):
+    app = create_app(str(tmp_path / "db"), {"edge": {"routes": {"mode": "enforce"}}}, bus_token=TEST_BUS_TOKEN)
+    with TestClient(app) as client:
+        for _ in range(3):
+            assert client.get("/v1/health").status_code == 401
+        assert client.get("/v1/install").status_code == 401
+        assert client.get("/v1/health", headers=BUS_AUTH).status_code == 401
+    assert caplog.text.count("route=GET /v1/health principal_kind=unknown") == 1
+    assert caplog.text.count("route=GET /v1/health principal_kind=admin") == 1
+    assert caplog.text.count("route=GET /v1/install principal_kind=unknown") == 1
 
 
 def test_agent_ws_rejects_unlisted_frame_even_with_bearer(tmp_path):
@@ -87,9 +102,18 @@ def test_webhook_freshness_metadata_binding_and_persistent_replay(tmp_path):
     with TestClient(create_app(db, config)) as client:
         assert client.post(endpoint, content=raw, headers=headers).status_code == 409
         assert len(client.app.state.bus.db.get_messages("github.push")) == 1
+        # Old receipts are pruned by the next authenticated event.
+        with client.app.state.bus.db.conn() as conn:
+            conn.execute("UPDATE webhook_receipts SET received_at = ?",
+                         (now - WEBHOOK_REPLAY_RETENTION_SECONDS - 1,))
+        other = b'{"ref":"refs/heads/other"}'
+        assert client.post(endpoint, content=other, headers=_signed_headers(other, now)).status_code == 200
+        # Aging a row out allows a newly signed delivery of that body, not a
+        # stale envelope; the original signature is still subject to freshness.
+        assert client.post(endpoint, content=raw, headers=_signed_headers(raw, now)).status_code == 200
 
 
-def test_warn_native_webhook_replay_cannot_change_delivery_id(tmp_path):
+def test_warn_native_webhook_replay_logs_without_blocking(tmp_path, caplog):
     config = {"github_webhook_secret": "native-test-key"}
     raw = b'{"ref":"refs/heads/example"}'
     signature = hmac.new(b"native-test-key", raw, hashlib.sha256).hexdigest()
@@ -97,7 +121,9 @@ def test_warn_native_webhook_replay_cannot_change_delivery_id(tmp_path):
     with TestClient(create_app(str(tmp_path / "db"), config)) as client:
         assert client.post("/v1/webhooks/github", content=raw, headers=headers).status_code == 200
         headers["X-GitHub-Delivery"] = "not-the-original-delivery"
-        assert client.post("/v1/webhooks/github", content=raw, headers=headers).status_code == 409
+        assert client.post("/v1/webhooks/github", content=raw, headers=headers).status_code == 200
+        assert "route=POST /v1/webhooks/github:replay principal_kind=webhook" in caplog.text
+        assert len(client.app.state.bus.db.get_messages("github.push")) == 2
 
 
 @pytest.mark.parametrize("capture", [False, True])
@@ -124,12 +150,13 @@ def test_dispatch_trace_payload_capture_is_opt_in(tmp_path, monkeypatch, capture
 
 
 @pytest.mark.asyncio
-async def test_remote_mcp_token_file_is_only_sent_to_https(tmp_path):
+@pytest.mark.parametrize("bus_url", ["https://bus.example", "http://100.64.0.1"])
+async def test_remote_mcp_token_file_prefers_https_but_accepts_tailnet_http(tmp_path, bus_url):
     token = tmp_path / "mcp.token"
     token.write_text("device-test-token\n")
     with pytest.raises(ValueError, match="HTTPS"):
         BusMCPAdapter("http://bus.example", origin_token_file=token)
-    adapter = BusMCPAdapter("https://bus.example", origin_token_file=token)
+    adapter = BusMCPAdapter(bus_url, origin_token_file=token)
     try:
         assert adapter._http.build_request("GET", f"{adapter.bus_url}/v1/health").headers["authorization"] == "Bearer device-test-token"
         assert not adapter._lifecycle_headers["Authorization"]
