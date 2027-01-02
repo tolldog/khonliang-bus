@@ -4,6 +4,14 @@ Milestone `ms_khonliang-bus_bc9a5551`. Planning IDs are not GitHub numbers. Coun
 
 **Ratchet:** observe → warn → enforce per surface behind current enforcement; never expose a port or restore a weaker denial to soak. Test positive owner flows in every enforcement slice: laptop MCP, dispatcher and Researcher OCR batches, Store review UI, genealogy publish/verdict, plus actual gateway approvals. Only `toll` is real until P5's **final** activation. Shared `commons` starts empty. Separate working copies may implement in parallel; release follows dependency/activation gates.
 
+## Owner decisions (2027-01-02)
+
+- **Licence:** the generic `khonliang-tenancy` package and the leak test kit are Apache-2.0.
+- **tolltop-pc:** stays an allowed engine for private work (`gpu_remote` is reserved for owner hardware); no tolltop-ai-only restriction for private blobs.
+- **drobo-dashboard:** bound to `127.0.0.1:8765` (configurable via `HOST`); not a listener exception.
+- **P0:** approved and in rollout. Applied: 0.8 engine perimeter (`khonliang-engine-guard`, Ollama on loopback). Deployed in warn mode: 0.5 bus-lib 812597e, 0.6 bus ee7761c (with `KHONLIANG_BUS_LISTEN=0.0.0.0:8788` preserving the guarded bind), 0.7 gateway 4f690bc (socket enrollment pending), 0.9 developer 4238ead. Enforce follows the warn soak and laptop MCP upgrade.
+- **Still open:** tenant #2 identity and needs; RPO/RTO, maintenance windows and legacy archive retention; credential/backup custodians; second human approver for declassification.
+
 ## P0 — Secure today's surfaces (5 PRs)
 
 **Entry:** retain nftables bus guard (8788/8789 limited to lo/tailscale0) and deployed WS enforcement; reconcile in-flight work, approve laptop upgrade and listener/UID manifest. **Exit:** all TCP/WS bus routes require exact-purpose auth; laptop MCP through TLS + restricted per-device token; side listeners unavailable to unauthorized peer/UID. TLS reverse proxy forwards **only the bus** and must never proxy loopback-trusting Store review or genealogy `include_private` routes. **Modes:** observe/warn new route checks only on fenced/ synthetic paths, then enforce; do not downgrade deployed WS auth, create anonymous health/proxy TCP or forget monitors. **Usable:** owner workflows plus gateway approvals run through authenticated edges or explicitly fenced local lanes. **Rollback:** keep encrypted front and app/UID deny, roll back to compatible backend/client or fence changed surface; no loosening deployed Store/Researcher gates.
