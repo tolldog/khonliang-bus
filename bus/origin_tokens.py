@@ -73,8 +73,19 @@ def _load_or_create(path: Path, *, mode: int = 0o600, owner: tuple[int, int] | N
 
 
 class OriginTokens:
-    def __init__(self, directory: str | Path):
+    def __init__(self, directory: str | Path, *, toll_devices: dict[str, str] | None = None):
         directory = Path(directory)
+        self._devices: dict[str, bytes] = {}
+        if toll_devices is not None:
+            if not isinstance(toll_devices, dict) or any(
+                not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)
+                or name in CLIENT_ORIGINS or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                for name, digest in toll_devices.items()
+            ):
+                raise ValueError("edge.toll_devices must map device names to SHA-256 hex verifiers")
+            if len(set(toll_devices.values())) != len(toll_devices):
+                raise ValueError("edge.toll_devices must use a distinct credential for each device")
+            self._devices = {name: bytes.fromhex(digest) for name, digest in toll_devices.items()}
         self.agent_directory = directory / "agents"
         self._client_verifiers = directory / "clients" / CLIENT_VERIFIERS
         self._lock = threading.Lock()
@@ -166,7 +177,12 @@ class OriginTokens:
             for origin, expected in self._clients.items():
                 if hmac.compare_digest(digest, expected):
                     return origin, origin
-            return ("agent", agent) if agent is not None else UNKNOWN_ORIGIN
+            if agent is not None:
+                return "agent", agent
+            for device, expected in self._devices.items():
+                if hmac.compare_digest(digest, expected):
+                    return "mcp", device
+            return UNKNOWN_ORIGIN
 
 
 def _set_access(path: Path, uid: int, gid: int, mode: int) -> None:

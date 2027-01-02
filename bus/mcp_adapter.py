@@ -112,7 +112,7 @@ MCP_TOOL_NAME_PREFIX: str = _mcp_tool_prefix(DEFAULT_MCP_SERVER_KEY)
 # Discovery moved to the dependency-free bus.discovery (fr_khonliang-bus_70862caa
 # PR 2) so non-MCP clients (the log agent) can import it without dragging in the
 # optional ``mcp`` package. Re-exported here for existing callers.
-from bus.auth import TOKEN_ENV, TOKEN_FILE_ENV, is_client_token_configured, read_client_token
+from bus.auth import TOKEN_ENV, TOKEN_FILE_ENV, read_client_token
 from bus.discovery import BUS_SOCK_PATH, _socket_live, discover_bus  # noqa: F401
 
 
@@ -161,6 +161,7 @@ class BusMCPAdapter:
         default_timeout_s: float | None = None,
         mcp_server_key: str | None = None,
         bus_token: str | None = None,
+        origin_token_file: str | Path | None = None,
     ):
         # A ``unix://<path>`` target routes over a Unix domain socket
         # (docs/bus-transport-contract.md, fr_khonliang-bus_aa5b25cf): httpx needs
@@ -197,13 +198,23 @@ class BusMCPAdapter:
         # default, so slow skills can run to completion while short calls
         # still return quickly.
         _timeout = httpx.Timeout(self.default_timeout_s)
-        token_path = Path(
-            os.environ.get("KHONLIANG_BUS_ORIGIN_TOKEN_FILE") or DEFAULT_ORIGIN_TOKEN_DIR / "clients" / "mcp.token"
-        )
-        try:
-            headers = {"Authorization": f"Bearer {read_token(token_path)}"}
-        except (OSError, ValueError):
-            headers = {}
+        explicit_origin = origin_token_file or os.environ.get("KHONLIANG_BUS_ORIGIN_TOKEN_FILE")
+        headers = {}
+        if not _is_local_bus(bus_url):
+            if bus_token:
+                raise ValueError("remote MCP uses its origin token, not a lifecycle token")
+            if explicit_origin:
+                parsed = urlparse(bus_url)
+                if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
+                    raise ValueError("remote bus credentials require an HTTPS URL without userinfo")
+                headers = {"Authorization": f"Bearer {read_token(Path(explicit_origin).expanduser())}"}
+        else:
+            token_path = Path(explicit_origin or DEFAULT_ORIGIN_TOKEN_DIR / "clients" / "mcp.token").expanduser()
+            try:
+                headers = {"Authorization": f"Bearer {read_token(token_path)}"}
+            except (OSError, ValueError):
+                if origin_token_file:
+                    raise
         # Connect to the bus directly, never through an ambient proxy that
         # would also receive its credentials.
         if self._uds_path is not None:
@@ -2033,6 +2044,10 @@ def main():
             "(unix:// or a loopback host)."
         ),
     )
+    parser.add_argument(
+        "--origin-token-file",
+        help="MCP origin bearer file (env: KHONLIANG_BUS_ORIGIN_TOKEN_FILE); remote buses require HTTPS",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -2046,20 +2061,24 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     bus_addr = discover_bus(args.bus)
-    # The default token file belongs to the local bus; send it to a remote bus
-    # only when the operator chose the file explicitly.
     bus_token = None
-    if is_client_token_configured(args.token_file) or _is_local_bus(bus_addr):
-        try:
+    origin_token_file = args.origin_token_file or os.environ.get("KHONLIANG_BUS_ORIGIN_TOKEN_FILE")
+    try:
+        if _is_local_bus(bus_addr):
             bus_token = read_client_token(args.token_file)
-        except (OSError, RuntimeError, ValueError) as exc:
-            parser.error(f"cannot use bus control token: {exc}")
-    adapter = BusMCPAdapter(
-        bus_addr,
-        default_timeout_s=default_timeout,
-        mcp_server_key=args.mcp_server_key,
-        bus_token=bus_token,
-    )
+        elif args.token_file:
+            parser.error("use --origin-token-file, not --token-file, for a remote bus")
+        elif not origin_token_file:
+            parser.error("remote MCP requires --origin-token-file or KHONLIANG_BUS_ORIGIN_TOKEN_FILE")
+        adapter = BusMCPAdapter(
+            bus_addr,
+            default_timeout_s=default_timeout,
+            mcp_server_key=args.mcp_server_key,
+            bus_token=bus_token,
+            origin_token_file=args.origin_token_file,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        parser.error(f"cannot configure bus credentials: {exc}")
     mcp = adapter.build()
 
     # Count the tools actually registered on the server rather than a

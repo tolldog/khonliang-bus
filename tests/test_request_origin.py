@@ -265,7 +265,7 @@ async def test_mcp_adapter_sends_only_bearer_and_existing_request_fields(origin_
     async_client = httpx.AsyncClient
     with monkeypatch.context() as patch:
         patch.setattr(httpx, "AsyncClient", lambda **kw: async_client(transport=CheckedTransport(app=client.app), **kw))
-        adapter = BusMCPAdapter("http://testserver")
+        adapter = BusMCPAdapter("http://localhost")
     try:
         result = await adapter._async_request("sink", "echo", {})
         expected = ("unknown", None) if source == "missing" else ("mcp", "mcp")

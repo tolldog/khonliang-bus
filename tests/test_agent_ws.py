@@ -123,7 +123,7 @@ def test_warn_delivers_without_trust_or_parent_proof(tmp_path, caplog):
             ws.send_json({"type": "response", "correlation_id": delivery["correlation_id"], "result": "ok"})
             assert request.result(timeout=2).json()["result"] == "ok"
             assert app.state.bus.db.parent_trace_origin(delivery["trace_id"], "target") is None
-    assert "ws_unauthenticated_register agent_id='target' mode=warn" in caplog.text
+    assert "edge_route_denial mode=warn route=WS /v1/agent:register principal_kind=unknown" in caplog.text
 
 
 def test_real_inflight_delivery_can_lower_only_its_recipient_origin(tmp_path):

@@ -119,12 +119,55 @@ Common MCP tools:
 Skill tools are generated dynamically from agent registrations. Tool names are
 namespaced by agent id, for example `developer-primary_next_work_unit`.
 
+### Bus edge and laptop MCP
+
+- `edge.routes.mode` (`--edge-routes-mode`, `KHONLIANG_BUS_EDGE_ROUTES_MODE`)
+  defaults to `warn`. Watch `edge_route_denial` for the route template and
+  principal kind. In `enforce`, send an origin bearer on normal HTTP calls,
+  including `GET /v1/health`, framework docs, and discovery. `GET /` is the
+  only public endpoint (empty `204`, not a health check). Agent WebSocket
+  registration and subscription keep their existing identity checks.
+- TCP binds `127.0.0.1` by default. Set `--host`/`--port` or use
+  `edge.listen` (`--edge-listen HOST:PORT`, `KHONLIANG_BUS_LISTEN`) explicitly
+  for a different bind, such as a Tailscale address. Preserve the UDS and
+  loopback clients when planning the change.
+- `edge.toll_devices` (`KHONLIANG_BUS_TOLL_DEVICE_VERIFIERS`) takes a JSON
+  object mapping a device name to a lowercase SHA-256 hex verifier of its
+  random bearer, without the file's trailing newline. Give each enrolled
+  laptop a separate high-entropy bearer in a mode `0600` file. Do not give it
+  an install, control, or operator token. Removing the verifier and restarting
+  the bus revokes that device's bearer.
+- `traces.payload_capture` defaults to `false`
+  (`--trace-payload-capture`, `KHONLIANG_BUS_TRACE_PAYLOAD_CAPTURE`). New
+  trace steps keep metadata but no raw args or error body. Push-back cannot
+  automatically replay a step without recorded args. This does not scrub old
+  traces or change retention for messages, artifacts, or dead letters.
+
+Once the Bus edge is enforced, front only the bus on private Tailscale
+HTTPS, not the Dispatcher HTTP API or any Store or Genealogy viewer. On the
+laptop, invoke the MCP adapter as:
+
+```sh
+python -m bus.mcp_adapter --bus https://<bus-tailnet-name> \
+  --origin-token-file ~/.khonliang/mcp-origin.token
+```
+
+Roll out in `warn` first, behind the existing host perimeter, after
+provisioning local client origin credentials. Confirm authenticated health
+and rehearse agent reconnect, approvals, dispatcher batches, and
+Store/Genealogy flows. Keep existing WS enforcement on. Promote the HTTP/WS
+edge only after the Gateway and Developer caller updates (P0 rows 0.7 and
+0.9) are deployed and the warn logs are clear. See
+[webhook management](docs/webhook-management.md) for the separate signed
+intake requirements.
+
 ### Lifecycle route authentication
 
 `POST /v1/install`, `DELETE /v1/install/{id}` and
 `POST /v1/install/{id}/{start,stop,restart}` require
 `Authorization: Bearer <token>` on every listener (TCP and UDS). Requests
-without an authorized credential return `401`. `GET /v1/install` stays open.
+without an authorized credential return `401`. `GET /v1/install` uses the
+ordinary edge origin credential in enforce mode.
 Lifecycle credentials are separate from request-origin credentials.
 
 The token lives in a file readable only by the bus's service user:
@@ -146,8 +189,10 @@ Deploy and agent installers use the full token. Clients also accept
 default file. The default is only for a local bus (UDS or loopback).
 Prefer files over token values in the environment.
 
-**Operator decision:** laptop MCP sessions may start, stop and restart
-installed agents, but may not install, replace or uninstall commands.
+A host-local operator MCP process can start, stop and restart installed
+agents using the separate control token, but cannot install, replace or
+uninstall commands with that credential. Remote laptop MCP does not take a
+lifecycle token.
 Configure the bus with `--control-token-file <path>` or
 `KHONLIANG_BUS_CONTROL_TOKEN_FILE` to enable a distinct control token. The bus
 creates and validates that file like the full token.

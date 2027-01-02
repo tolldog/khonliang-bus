@@ -24,6 +24,7 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -66,13 +67,11 @@ class Orchestrator:
         http: httpx.AsyncClient,
         ollama_url: str = "http://localhost:11434",
         default_model: str = "qwen2.5:7b",
-        bus_url: str = "http://localhost:8787",
     ):
         self.db = db
         self._http = http
         self.ollama_url = ollama_url.rstrip("/")
         self.default_model = default_model
-        self.bus_url = bus_url.rstrip("/")
 
     async def orchestrate(
         self,
@@ -80,6 +79,8 @@ class Orchestrator:
         context: dict[str, Any] | None = None,
         model: str = "",
         trace_id: str = "",
+        *,
+        dispatch: Callable[[str, str, dict], Awaitable[dict]],
     ) -> dict[str, Any]:
         """Plan and execute a dynamic multi-agent flow for the given task.
 
@@ -151,17 +152,10 @@ class Orchestrator:
             use_ws_path = callback_url.startswith("ws:") or callback_url.startswith("wss:")
             try:
                 if use_ws_path:
-                    # WebSocket agents: route through the bus /v1/request endpoint
-                    r = await self._http.post(
-                        f"{self.bus_url}/v1/request",
-                        json={
-                            "agent_type": agent_type,
-                            "operation": operation,
-                            "args": resolved_args,
-                            "timeout": 30,
-                        },
-                        timeout=30.0,
-                    )
+                    # This is an internal call, not an unauthenticated HTTP request
+                    # back through the public edge.
+                    result = await dispatch(agent_type, operation, resolved_args)
+                    r = None
                 else:
                     r = await self._http.post(
                         f"{callback_url}/v1/handle",
@@ -178,8 +172,9 @@ class Orchestrator:
                     )
                 duration_ms = int((time.monotonic() - t0) * 1000)
 
-                if r.status_code == 200:
-                    result = r.json()
+                if r is None or r.status_code == 200:
+                    if r is not None:
+                        result = r.json()
                     step_result = result.get("result", result)
                     self.db.finish_trace_step(trace_id, i, status="ok", duration_ms=duration_ms)
                 else:

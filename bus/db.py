@@ -104,6 +104,11 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_topic ON messages(topic, sequence);
 
+-- A replay receipt and its event are committed in the same transaction.
+CREATE TABLE IF NOT EXISTS webhook_receipts (
+    digest BLOB PRIMARY KEY NOT NULL
+);
+
 -- Supports list_topics()'s GROUP BY topic + MIN/MAX(created_at) +
 -- ORDER BY last_fired_at DESC. Without this, GET /v1/topics scans
 -- the entire ``messages`` table and slows down as the bus runs
@@ -271,6 +276,7 @@ class BusDB:
 
     def __init__(self, db_path: str = "data/bus.db"):
         self.db_path = db_path
+        self.trace_payload_capture = False
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
@@ -646,8 +652,17 @@ class BusDB:
 
     # -- messages (pub/sub) --
 
-    def publish_message(self, topic: str, payload: Any, source: str) -> int:
+    def publish_message(
+        self, topic: str, payload: Any, source: str, *,
+        webhook_receipt: bytes | None = None,
+    ) -> int | None:
         with self.conn() as c:
+            if webhook_receipt is not None:
+                if not c.execute(
+                    "INSERT INTO webhook_receipts (digest) VALUES (?) ON CONFLICT(digest) DO NOTHING",
+                    (webhook_receipt,),
+                ).rowcount:
+                    return None
             seq = c.execute(
                 "SELECT COALESCE(MAX(sequence), 0) + 1 FROM messages WHERE topic = ?",
                 (topic,),
@@ -923,7 +938,7 @@ class BusDB:
         principal: str | None = None,
         new_trace: bool = False,
     ) -> str:
-        args_json = json.dumps(args) if args else None
+        args_json = json.dumps(args) if self.trace_payload_capture and args is not None else None
         with self.conn() as c:
             if new_trace:
                 # A caller's suggested trace ID must not overwrite a live or
@@ -976,7 +991,7 @@ class BusDB:
         with self.conn() as c:
             c.execute(
                 "UPDATE trace_steps SET finished_at = datetime('now'), status = ?, duration_ms = ?, error = ? WHERE trace_id = ? AND step = ?",
-                (status, duration_ms, error, trace_id, step),
+                (status, duration_ms, error if self.trace_payload_capture else None, trace_id, step),
             )
 
     def get_trace(self, trace_id: str) -> list[dict[str, Any]]:
