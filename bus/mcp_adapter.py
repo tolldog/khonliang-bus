@@ -2059,7 +2059,7 @@ def main():
         help="MCP origin bearer file (env: KHONLIANG_BUS_ORIGIN_TOKEN_FILE); use HTTPS when available",
     )
     parser.add_argument("--allow-insecure-tailnet", action="store_true",
-                        help="Temporarily allow HTTP credentials to a trusted tailnet hostname")
+                        help="Allow plain HTTP with credentials to any host; use only for a trusted tailnet host")
     args = parser.parse_args()
 
     logging.basicConfig(

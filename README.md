@@ -151,10 +151,12 @@ namespaced by agent id, for example `developer-primary_next_work_unit`.
   body from the returned artifact ID. Set it to `false` only if callers can
   work with status/metadata alone. It does not affect unrelated artifacts.
 
-Until the private Tailscale HTTPS front exists, the existing restricted
-tailnet HTTP path remains supported on `100.64.0.0/10` addresses. For an
-existing trusted tailnet hostname, explicitly pass `--allow-insecure-tailnet`
-temporarily. In warn mode the adapter can still start without a token if
+Until the private Tailscale HTTPS front exists, the adapter automatically
+allows credentialed HTTP to `100.64.0.0/10` because the existing remote bus
+listener is reachable only over the guarded tailnet. The address range alone
+does not establish trust. The `--allow-insecure-tailnet` flag permits plain
+HTTP with credentials to **any host**; use it only temporarily for a known
+tailnet host. In warn mode the adapter can still start without a token if
 none is configured. Once enforced, front only the bus with private
 Tailscale HTTPS, not the Dispatcher HTTP API or any Store or Genealogy
 viewer. On the laptop, invoke the MCP adapter as:
@@ -172,6 +174,12 @@ edge only after the Gateway and Developer caller updates (P0 rows 0.7 and
 0.9) are deployed and the warn logs are clear. See
 [webhook management](docs/webhook-management.md) for the separate signed
 intake requirements.
+
+Webhook replay receipts expire after seven days to bound storage. Within
+that window, enforce rejects a duplicate body even if it is re-signed.
+After expiry, a fresh valid envelope can deliver the same body again; an
+expired envelope is still rejected by the separate five-minute signature
+window.
 
 ### Lifecycle route authentication
 
